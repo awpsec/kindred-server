@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runSession, providerAdapter, customToolContext, customSkillListing, responseBudget, compactionSettings, progressReminder, pruneScreenshots, guardedFetch, HarnessError } from '../session.mjs';
+import { runSession, providerAdapter, customToolContext, customSkillListing, responseBudget, compactionSettings, progressReminder, pruneScreenshots, guardedFetch, HarnessError, userImages } from '../session.mjs';
 
 const remember = { name: 'remember', description: 'Save a short fact.', inputSchema: {
   type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false,
@@ -741,4 +741,12 @@ test('custom SDK compacts a tool loop before 32K headroom is consumed, including
   assert.equal(result.output, 'Done.');
   assert.equal(actions, 3, 'compaction must not repeat completed actions');
   assert(events.some(e => e.type === 'context' && e.state === 'compacted'));
+});
+
+test('user-attached images become native image input and invalid input is rejected', () => {
+  assert.deepEqual(userImages(undefined), []);
+  assert.deepEqual(userImages(['data:image/png;base64,AAAA']), [{ type: 'image', mimeType: 'image/png', data: 'AAAA' }]);
+  assert.throws(() => userImages(['https://example.com/a.png']), HarnessError);
+  assert.throws(() => userImages(['data:image/svg+xml;base64,AAAA']), HarnessError);
+  assert.throws(() => userImages(Array(9).fill('data:image/png;base64,AAAA')), HarnessError);
 });

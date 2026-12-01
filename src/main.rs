@@ -18,6 +18,7 @@ mod work_rules;
 mod artifact_export;
 mod chat_edit;
 mod artifact_library;
+mod attachment_input;
 mod attachments;
 mod attention;
 mod avatars;

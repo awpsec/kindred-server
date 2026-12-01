@@ -180,12 +180,14 @@ async fn run_worker(
         .chain(crate::tool_catalog::available(app,bot,run).iter())
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
+    let vision=model_info["vision"]==true;
+    let attached=crate::attachment_input::prepare(app,run,&crate::attachment_input::run_files(&app.db,run)?,vision).await;
     send(&mut input, json!({
         "type":"start", "protocol":1, "followup_protocol":1, "provider":bot.provider, "model":bot.model,
         "session_id":format!("{}:{}",bot.id,run.chat_id),
         "model_info":model_info, "api_key":key, "endpoint":endpoint, "fixture":fixture,
         "request_timeout_ms":app.config.request_timeout_seconds * 1000,
-        "instructions":prepared.instructions, "live_context":prepared.live_context, "prompt":run.prompt, "tools":tools,
+        "instructions":prepared.instructions, "live_context":prepared.live_context, "prompt":attached.prompt(&run.prompt), "images":attached.images, "tools":tools,
         "context_protocol":1,"context_checkpoint":prepared.checkpoint,
         "reasoning_effort":bot.reasoning_effort, "require_zdr":app.config.openrouter.require_zdr,
         "max_steps":app.config.max_steps
@@ -279,7 +281,8 @@ async fn run_worker(
                 if native_followup&&followup_offer.is_none()&&!initial_boundary {
                     if !app.account_disabled(){if let Some(offer)=app.db.offer_followups(run)? {
                         let id=runtime::string(&offer,"id")?;app.db.dispatch_followup(run,id)?;
-                        tool_result["kindred_followup"]=json!({"offer_id":id,"prompt":crate::conversation_updates::followup_prompt(&offer)?});followup_offer=Some(id.into());
+                        let attached=crate::attachment_input::prepare(app,run,&crate::attachment_input::offer_files(&offer),vision).await;
+                        tool_result["kindred_followup"]=json!({"offer_id":id,"prompt":attached.prompt(&crate::conversation_updates::followup_prompt(&offer)?),"images":attached.images});followup_offer=Some(id.into());
                     }}
                 }
                 send(
@@ -313,7 +316,7 @@ async fn run_worker(
                 if let Some(offer)=followup_offer.take(){app.db.complete_followup_turn(run,&offer)?;}
                 ensure!(!app.account_disabled(),"This account is disabled");
                 let offer=app.db.offer_followups(run)?;
-                let decision=if let Some(offer)=&offer {json!({"type":"turn_decision","id":input_id,"offer_id":offer["id"],"prompt":crate::conversation_updates::followup_prompt(offer)?})} else {json!({"type":"turn_decision","id":input_id,"finish":true})};
+                let decision=if let Some(offer)=&offer {let attached=crate::attachment_input::prepare(app,run,&crate::attachment_input::offer_files(offer),vision).await;json!({"type":"turn_decision","id":input_id,"offer_id":offer["id"],"prompt":attached.prompt(&crate::conversation_updates::followup_prompt(offer)?),"images":attached.images})} else {json!({"type":"turn_decision","id":input_id,"finish":true})};
                 if let Some(offer)=&offer {app.db.dispatch_followup(run,runtime::string(offer,"id")?)?;}
                 send(&mut input,decision).await?;
                 if let Some(offer)=offer {let id=runtime::string(&offer,"id")?;app.db.followup_transported(run,id)?;followup_offer=Some(id.into());}

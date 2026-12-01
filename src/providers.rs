@@ -413,9 +413,10 @@ async fn codex_rpc(app: &App, bot: &Bot, run: &Run, rpc: &mut Rpc) -> Result<Str
         "model_selected",
         json!({"provider":"codex","model":model,"reasoning_effort":effort,"context_resumed":resumed}),
     )?;
+    let attached=crate::attachment_input::prepare(app,run,&crate::attachment_input::run_files(&app.db,run)?,true).await;
     let started=rpc.request(
         "turn/start",
-        json!({"threadId":thread_id,"effort":effort,"input":[{"type":"text","text":prepared.input(&run.prompt)}]}),
+        json!({"threadId":thread_id,"effort":effort,"input":crate::attachment_input::codex_input(prepared.input(&run.prompt),&attached)}),
     )
     .await?;
     let mut current_turn=started.pointer("/turn/id").and_then(Value::as_str).map(str::to_owned);
@@ -527,7 +528,8 @@ async fn codex_rpc(app: &App, bot: &Bot, run: &Run, rpc: &mut Rpc) -> Result<Str
                     ensure!(!app.account_disabled(),"This account is disabled");
                     if let Some(offer)=app.db.offer_followups(run)? {
                         let id=runtime::string(&offer,"id")?;app.db.dispatch_followup(run,id)?;
-                        let accepted=rpc.request("turn/steer",json!({"threadId":thread_id,"expectedTurnId":turn,"input":[{"type":"text","text":crate::conversation_updates::followup_prompt(&offer)?}]})).await?;
+                        let attached=crate::attachment_input::prepare(app,run,&crate::attachment_input::offer_files(&offer),true).await;
+                        let accepted=rpc.request("turn/steer",json!({"threadId":thread_id,"expectedTurnId":turn,"input":crate::attachment_input::codex_input(crate::conversation_updates::followup_prompt(&offer)?,&attached)})).await?;
                         ensure!(accepted["turnId"].as_str()==Some(turn),"Codex steering changed the active turn");
                         app.db.followup_transported(run,id)?;followup_offer=Some((id.into(),turn.into()));output.clear();
                     }
@@ -591,7 +593,8 @@ async fn codex_rpc(app: &App, bot: &Bot, run: &Run, rpc: &mut Rpc) -> Result<Str
                 if let Some(offer)=app.db.offer_followups(run)? {
                     app.db.event(&run.id,"followup_parent_completed",json!({"offer_id":offer["id"],"output":output}))?;
                     app.db.dispatch_followup(run,runtime::string(&offer,"id")?)?;
-                    let next=rpc.request("turn/start",json!({"threadId":thread_id,"effort":effort,"input":[{"type":"text","text":crate::conversation_updates::followup_prompt(&offer)?}]})).await?;
+                    let attached=crate::attachment_input::prepare(app,run,&crate::attachment_input::offer_files(&offer),true).await;
+                    let next=rpc.request("turn/start",json!({"threadId":thread_id,"effort":effort,"input":crate::attachment_input::codex_input(crate::conversation_updates::followup_prompt(&offer)?,&attached)})).await?;
                     let turn=next.pointer("/turn/id").and_then(Value::as_str).context("Codex follow-up turn identity missing")?;
                     let id=runtime::string(&offer,"id")?;app.db.followup_transported(run,id)?;current_turn=Some(turn.into());followup_offer=Some((id.into(),turn.into()));output.clear();usage.begin_turn();usage.record(app,bot,run,&model)?;continue;
                 }

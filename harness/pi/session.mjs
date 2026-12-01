@@ -367,7 +367,8 @@ export async function runSession(request, callTool, emit, signal, options = {}) 
         if(result.kindred_followup){
           const next=result.kindred_followup;
           if(request.followup_protocol!==1||currentInputId!=='initial'||typeof next.offer_id!=='string'||typeof next.prompt!=='string'||!next.prompt.trim()) throw new HarnessError('protocol');
-          await session.steer(next.prompt);currentInputId=next.offer_id;
+          const steerImages=userImages(next.images);
+          await session.steer(next.prompt, steerImages.length ? steerImages : undefined);currentInputId=next.offer_id;
         }
         const text = custom && tool.name === 'skills_list' && result.failed !== true ? customSkillListing(result.text || '') : result.text || '';
         const content = [{ type: 'text', text }];
@@ -441,9 +442,10 @@ export async function runSession(request, callTool, emit, signal, options = {}) 
     if (signal?.aborted) throw new HarnessError('aborted');
     try {
       let prompt=request.live_context ? `${request.live_context}\n\n${request.prompt}` : request.prompt;
+      let images=userImages(request.images);
       while (true) {
         emptyEnding = false;
-        await session.prompt(prompt, { expandPromptTemplates: false });
+        await session.prompt(prompt, { expandPromptTemplates: false, ...(images.length ? { images } : {}) });
         if (custom && emptyEnding && !failure.value && !signal?.aborted) {
           // One same-context, tools-disabled summary. Do not replay any action.
           recoveringResult = true;
@@ -463,7 +465,7 @@ export async function runSession(request, callTool, emit, signal, options = {}) 
         const next=await options.nextTurn(currentInputId);
         if (!next) break;
         if (typeof next.offer_id!=='string'||typeof next.prompt!=='string'||!next.prompt.trim()) throw new HarnessError('protocol');
-        currentInputId=next.offer_id;prompt=next.prompt;
+        currentInputId=next.offer_id;prompt=next.prompt;images=userImages(next.images);
       }
     }
     catch { throw signal?.aborted ? new HarnessError('aborted') : failure.value || new HarnessError('harness'); }
@@ -475,4 +477,16 @@ export async function runSession(request, callTool, emit, signal, options = {}) 
     session?.dispose();
     await rm(temporary, { recursive: true, force: true });
   }
+}
+
+// Images the user attached to a message, as native model input. Kindred only
+// sends them for vision-capable models.
+export function userImages(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 8) throw new HarnessError('protocol');
+  return value.map(url => {
+    const match = typeof url === 'string' && /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/.exec(url);
+    if (!match || match[2].length > 7 * 1024 * 1024) throw new HarnessError('image');
+    return { type: 'image', mimeType: match[1], data: match[2] };
+  });
 }

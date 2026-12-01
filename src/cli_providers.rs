@@ -199,8 +199,11 @@ async fn run_child_context(app:&App,bot:&Bot,run:&Run,mut child:tokio::process::
         .collect();
     let prepared = if context_enabled {Some(crate::harness_context::prepare(app,bot,run,&tools,None,"claude-cli-context-v1",&json!({"effort":bot.reasoning_effort}))?)} else {None}
         .filter(|p|p.retention_enabled());
+    // Claude Code takes image blocks; Kimi Code receives the saved file paths only.
+    let vision=bot.provider=="claude-code";
+    let attached=crate::attachment_input::prepare(app,run,&crate::attachment_input::run_files(&app.db,run)?,vision).await;
     let mut start=json!({"type":"start","protocol":1,"followup_protocol":1,"provider":bot.provider,"model":bot.model,"reasoning_effort":bot.reasoning_effort,
-        "instructions":if let Some(p)=&prepared {p.instructions.clone()} else {runtime::instructions_for(app,bot,run,&tools,None)?},"prompt":run.prompt,"tools":tools,"max_steps":app.config.max_steps});
+        "instructions":if let Some(p)=&prepared {p.instructions.clone()} else {runtime::instructions_for(app,bot,run,&tools,None)?},"prompt":attached.prompt(&run.prompt),"images":attached.images,"tools":tools,"max_steps":app.config.max_steps});
     if let Some(p)=&prepared {
         start["context_protocol"]=json!(1);start["context_session_id"]=json!(p.session_id);
         start["context_resume"]=json!(p.resumed);start["live_context"]=json!(p.live_context);
@@ -498,7 +501,10 @@ async fn run_child_context(app:&App,bot:&Bot,run:&Run,mut child:tokio::process::
                 if let Some(offer)=followup_offer.take(){app.db.complete_followup_turn(run,&offer)?;}
                 ensure!(!app.account_disabled(),"This account is disabled");
                 let offer=app.db.offer_followups(run)?;
-                let decision=if let Some(offer)=&offer {json!({"type":"turn_decision","id":format!("turn-{input_id}"),"offer_id":offer["id"],"prompt":crate::conversation_updates::followup_prompt(offer)?})} else {json!({"type":"turn_decision","id":format!("turn-{input_id}"),"finish":true})};
+                let decision=if let Some(offer)=&offer {
+                    let attached=crate::attachment_input::prepare(app,run,&crate::attachment_input::offer_files(offer),bot.provider=="claude-code").await;
+                    json!({"type":"turn_decision","id":format!("turn-{input_id}"),"offer_id":offer["id"],"prompt":attached.prompt(&crate::conversation_updates::followup_prompt(offer)?),"images":attached.images})
+                } else {json!({"type":"turn_decision","id":format!("turn-{input_id}"),"finish":true})};
                 if let Some(offer)=&offer {app.db.event(&run.id,"followup_parent_completed",json!({"offer_id":offer["id"],"output":final_reply}))?;app.db.dispatch_followup(run,runtime::string(offer,"id")?)?;}
                 crate::pi::send(&mut input,decision).await?;
                 if let Some(offer)=offer {let id=runtime::string(&offer,"id")?;app.db.followup_transported(run,id)?;followup_offer=Some(id.into());}
@@ -565,6 +571,36 @@ pub(crate) async fn routine_protocol_fixture(app: &App, bot: &Bot, run: &Run, sc
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    #[tokio::test]
+    async fn attached_images_reach_claude_as_native_input_and_kimi_as_saved_files() {
+        for (provider,expected_images) in [("claude-code",1usize),("kimi-code",0)] {
+            let app=crate::tests::app();let bot=crate::tests::bot(&app.db,provider);
+            let chat=format!("dm-{}",bot.id);
+            // Queuing creates the direct chat; finish that run so the message below starts its own.
+            app.db.queue(&bot.id,"Earlier request",0).unwrap();
+            let earlier=app.db.claim_bot(&bot.id).unwrap().unwrap();app.db.finish(&earlier.id,"completed","Done","").unwrap();
+            let mut png=Vec::new();
+            image::DynamicImage::ImageRgb8(image::RgbImage::new(3,2)).write_to(&mut std::io::Cursor::new(&mut png),image::ImageFormat::Png).unwrap();
+            use base64::Engine;
+            let file=app.db.upload_file(&chat,"audit.png",&base64::engine::general_purpose::STANDARD.encode(&png)).unwrap();
+            app.db.chat_send_files(&chat,"Add this screenshot to the report",&[],&[file["id"].as_str().unwrap().to_string()]).unwrap();
+            let run=app.db.claim_bot(&bot.id).unwrap().unwrap();
+            let script=format!(r#"import sys,json
+r=json.loads(sys.stdin.readline())
+assert r['prompt'].startswith('Add this screenshot to the report'), r['prompt']
+assert 'Files the user attached to this message' in r['prompt'] and 'audit.png' in r['prompt'], r['prompt']
+assert len(r['images'])=={expected_images}, r['images']
+assert all(i.startswith('data:image/png;base64,') for i in r['images'])
+print(json.dumps({{'type':'ready','protocol':1,'provider':r['provider'],'model':r['model'],'reasoning_effort':r['reasoning_effort']}}),flush=True)
+print(json.dumps({{'type':'assistant','text':'Seen'}}),flush=True)
+print(json.dumps({{'type':'complete','output':'Seen'}}),flush=True)
+"#);
+            let child=tokio::process::Command::new("python3").args(["-u","-c",&script])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn().unwrap();
+            assert_eq!(run_child_context(&app,&bot,&run,child,false).await.unwrap(),"Seen",
+"{provider}");
+        }
+    }
     #[tokio::test]
     async fn legacy_helper_receives_complete_context_without_session_extension() {
         let app=crate::tests::app();let bot=crate::tests::bot(&app.db,"claude-code");

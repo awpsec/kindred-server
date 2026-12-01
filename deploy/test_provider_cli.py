@@ -42,6 +42,14 @@ class SubscriptionAccountIsolation(unittest.TestCase):
                 self.assertEqual(bridge.account('claude-code','usage',{})['email'],'personal@example.test')
                 self.assertEqual(bridge.claude_quota(legacy,identity),[])
 
+class AttachedImages(unittest.TestCase):
+    def test_claude_turn_carries_native_image_blocks(self):
+        self.assertEqual(bridge.claude_content('hi', None), 'hi')
+        self.assertEqual(bridge.claude_content('hi', ['data:image/png;base64,AAAA']), [
+            {'type':'text','text':'hi'},
+            {'type':'image','source':{'type':'base64','media_type':'image/png','data':'AAAA'}}])
+        for bad in (['https://example.com/a.png'], ['data:image/svg+xml;base64,AAAA'], ['data:image/png;base64,AAAA']*9, 'data:image/png;base64,AAAA'):
+            with self.assertRaises(ValueError): bridge.claude_content('hi', bad)
 class UsageReconciliation(unittest.TestCase):
     def test_final_output_updates_same_receipt_without_double_counting_input(self):
         ledger=bridge.ClaudeUsageReconciliation()
