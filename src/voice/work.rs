@@ -287,18 +287,21 @@ pub(super) fn context(db: &Db, chat: &str) -> Result<Vec<Value>> {
     super::restore_context(db, &mut messages)?;
     let seqs: Vec<i64> = messages.iter().filter_map(|m| m["seq"].as_i64()).collect();
     let hidden = crate::continuity::store::hidden_sources(db, chat, &seqs)?;
-    // Bound bytes as well as message count: a long multilingual chat must fit
-    // Live's initial-history budget, leaving room for identity and memory.
-    let mut remaining = 5000usize;
-    let mut input: Vec<Value> = messages.iter().rev().filter(|m| !hidden.contains(&m["seq"].as_i64().unwrap_or(0)) && ["message","result","voice_call","voice_recap"].contains(&m["kind"].as_str().unwrap_or(""))).take(16).filter_map(|m| {
+    // Bound bytes as well as message count, leaving room for identity and memory.
+    // About 5k tokens: enough for the conversation the caller is continuing.
+    let mut remaining = 20_000usize;
+    let mut input: Vec<Value> = messages.iter().rev().filter(|m| !hidden.contains(&m["seq"].as_i64().unwrap_or(0)) && ["message","result","voice_call","voice_recap"].contains(&m["kind"].as_str().unwrap_or(""))).take(24).filter_map(|m| {
         let user = m["sender"] == "user";
         let text = m["text"].as_str().unwrap_or("");
         if remaining < 100 || text.trim().is_empty() { return None; }
-        let limit=remaining.min(1000);
+        let limit=remaining.min(3500);
         let text=if text.len()>limit {
-            let mut start=text.len().saturating_sub(limit-40);
-            while !text.is_char_boundary(start) {start+=1;}
-            format!("[Earlier portion omitted] {}",&text[start..])
+            // Replies lead with their answer; keep the opening and the close.
+            let mut head=(limit*2/3).min(text.len());
+            while !text.is_char_boundary(head) {head-=1;}
+            let mut tail=text.len().saturating_sub(limit/3-40);
+            while !text.is_char_boundary(tail) {tail+=1;}
+            format!("{} [middle omitted] {}",&text[..head],&text[tail..])
         } else {text.to_owned()};
         remaining=remaining.saturating_sub(text.len());
         Some(json!({"type":"message","role":if user {"user"} else {"assistant"},"content":[{"type":if user {"input_text"} else {"output_text"},"text":text}]}))
@@ -386,8 +389,10 @@ mod tests {
         }
         let input=context(&app.db,&chat).unwrap();
         let texts:Vec<&str>=input.iter().map(|m|m["content"][0]["text"].as_str().unwrap()).collect();
-        assert!(texts.iter().map(|t|t.len()).sum::<usize>()<=5000);
-        assert!(texts.iter().all(|t|t.len()<=1000));
+        assert!(texts.iter().map(|t|t.len()).sum::<usize>()<=20_000);
+        assert!(texts.iter().all(|t|t.len()<=3600));
+        // Long replies keep their opening as well as their close.
+        assert!(texts.last().unwrap().starts_with("🎙会話"));
         assert!(texts.last().unwrap().ends_with("newest-23"));
         assert!(!texts.concat().contains("newest-0"));
     }

@@ -27,6 +27,7 @@ use std::{
 use tokio_tungstenite::tungstenite::{Message as UpstreamMessage, client::IntoClientRequest};
 mod work;
 mod conversation;
+mod farewell;
 pub(crate) mod session;
 mod options;
 use options::{PaceUpdate, SpeakingPace};
@@ -592,6 +593,9 @@ where
     let mut last_audio = Instant::now();
     let mut muted = false;
     let mut opening = conversation::Opening::default();
+    let mut farewell = farewell::Farewell::default();
+    // Greeting and goodbye timing need finer steps than the 1 s heartbeat.
+    let mut quick = tokio::time::interval(Duration::from_millis(200));
     loop {
         if closing.is_none() && running.is_empty() {
             if let Some(tool)=pending.pop_front() {
@@ -621,8 +625,8 @@ where
                     "session.started"=>{ensure!(started.is_none(),"Duplicate start.");started=Some(Instant::now());connected=Instant::now();last_audio=Instant::now();
                         {let c=app.db.0.lock().unwrap();ensure!(!crate::workspace_transfer::frozen(&c)?,"This workspace is moving.");c.execute("UPDATE voice_calls SET started=? WHERE id=?",params![db::now(),ticket.id])?;}
                         send(client,json!({"type":"started","id":ticket.id,"started_ms":db::now()*1000})).await?;},
-                    "session.input_transcript.delta"|"session.output_transcript.delta"=>{if event["delta"].as_str().is_some_and(|text|!text.trim().is_empty()) {opening.activity();}transcript.append(&event)?;if event["type"]=="session.input_transcript.delta" {health.input_transcript_events+=1;}else{health.output_transcript_events+=1;}if let Some(start)=started {checkpoint(&app.db,&ticket.id,&transcript,elapsed(start,closing))?;}},
-                    "session.output_audio.delta"=>{if closing.is_none(){let bytes=audio_bytes(&event["delta"],96000)?;opening.audio(&bytes,false);health.output_frames+=1;health.output_bytes+=bytes.len() as u64;send(client,json!({"type":"audio","data":event["delta"]})).await?;}},
+                    "session.input_transcript.delta"|"session.output_transcript.delta"=>{if event["delta"].as_str().is_some_and(|text|!text.trim().is_empty()) {opening.activity();}if event["type"]=="session.input_transcript.delta" {farewell.input(event["delta"].as_str().unwrap_or(""),Instant::now());}transcript.append(&event)?;if event["type"]=="session.input_transcript.delta" {health.input_transcript_events+=1;}else{health.output_transcript_events+=1;}if let Some(start)=started {checkpoint(&app.db,&ticket.id,&transcript,elapsed(start,closing))?;}},
+                    "session.output_audio.delta"=>{if closing.is_none(){let bytes=audio_bytes(&event["delta"],96000)?;opening.audio(&bytes,false);farewell.output_audio(bytes.len(),Instant::now());health.output_frames+=1;health.output_bytes+=bytes.len() as u64;send(client,json!({"type":"audio","data":event["delta"]})).await?;}},
                     "session.delegation.created"=>{
                         opening.activity();
                         ensure!(started.is_some(),"Call has not started.");
@@ -697,6 +701,22 @@ where
                 };
                 send_upstream(&mut upstream,command).await?;
             },
+            _=quick.tick()=>{
+                if closing.is_none() && started.is_some() && farewell.due(Instant::now()) {
+                    // The caller said goodbye and the reply has finished playing.
+                    app.db.event(&run.id,"voice_farewell_hangup",json!({}))?;
+                    send(client,json!({"type":"ending","reason":"farewell"})).await?;
+                    closing=Some(Instant::now());send_upstream(&mut upstream,json!({"type":"session.close"})).await?;
+                    continue;
+                }
+                if closing.is_none() {
+                    if let Some(start)=started {
+                        let waiting=action_notice;
+                        let ready=!muted && !waiting && health.input_frames>0 && last_audio.elapsed()<Duration::from_secs(1);
+                        if let Some(command)=opening.command(start.elapsed(),ready) {send_upstream(&mut upstream,command).await?;}
+                    }
+                }
+            },
             _=heartbeat.tick()=>{
                 if let Some(start)=started {checkpoint(&app.db,&ticket.id,&transcript,elapsed(start,closing))?;health.save(&app.db,&ticket.id,None)?;}
                 if started.is_some() && closing.is_none() && audio_overdue(last_audio,muted) {
@@ -711,10 +731,6 @@ where
                         send_upstream(&mut upstream,json!({"type":"session.commentary.append","event_id":db::id(),"delegation_id":null,"content":"The current action needs your explicit review or participation using the pending card in chat. It has not completed. Spoken agreement does not submit that card."})).await?;
                     }
                     action_notice=waiting;
-                    if let Some(start)=started {
-                        let ready=!muted && !waiting && health.input_frames>0 && last_audio.elapsed()<Duration::from_secs(1);
-                        if let Some(command)=opening.command(start.elapsed(),ready) {send_upstream(&mut upstream,command).await?;}
-                    }
                 }
                 if closing.is_some_and(|t|t.elapsed()>Duration::from_secs(15)){break;}
                 if started.is_none()&&connected.elapsed()>Duration::from_secs(20){anyhow::bail!("Voice start timed out.");}

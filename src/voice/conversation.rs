@@ -25,6 +25,7 @@ pub(super) fn instructions(bot: &Bot, pace: SpeakingPace) -> String {
          Speak like a helpful colleague: natural, direct, brief, with room for the user to respond. {}\n\
          Backchannel policy: Use occasional quiet listening acknowledgments without competing with the caller. Do not repeat checking acknowledgments or narrate handoffs.\n\
          Interruption policy: Yield immediately when the caller interrupts or corrects you. Listen before continuing.\n\
+         Ending policy: When the caller says goodbye or that they are done, answer with one short, warm goodbye and nothing else. The app hangs up after your goodbye plays. Do not ask whether they need anything else.\n\
          Delegation policy:\n\
          Backend tools: your configured memory, chat history, connections, web lookup and permitted computer tools.\n\
          Generate <|SpawnThinking|> when a clear spoken request needs current facts, tools, missing context or careful reasoning. Wait for verified results before claiming an action completed.\n\
@@ -83,12 +84,13 @@ impl Opening {
             self.activity();
             return None;
         }
-        if elapsed < Duration::from_secs(2) || !ready {
+        // Long enough to hear whether the caller speaks first, short enough to feel instant.
+        if elapsed < Duration::from_millis(900) || !ready {
             return None;
         }
         self.activity();
         Some(
-            json!({"type":"session.commentary.append","event_id":db::id(),"delegation_id":null,"content":"The caller has connected and is quiet. Greet them once in one short, natural sentence using your configured bot name, then listen. Do not recap or start old work. If the caller begins speaking, yield to them instead."}),
+            json!({"type":"session.commentary.append","event_id":db::id(),"delegation_id":null,"content":"The caller has connected and is quiet. Greet them once with a few natural words, like a colleague picking up, then listen. Do not say your name unless it fits naturally. Do not recap or start old work. If the caller begins speaking, yield to them instead."}),
         )
     }
 }
@@ -193,7 +195,7 @@ mod tests {
                 }
                 let event: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
                 if event["type"] == "session.commentary.append" {
-                    assert!(began.elapsed() >= Duration::from_secs(2));
+                    assert!(began.elapsed() >= Duration::from_millis(900));
                     assert!(
                         event["content"]
                             .as_str()
