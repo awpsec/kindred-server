@@ -25,7 +25,7 @@ pub(super) fn instructions(bot: &Bot, pace: SpeakingPace) -> String {
          Speak like a helpful colleague: natural, direct, brief, with room for the user to respond. {}\n\
          Backchannel policy: Use occasional quiet listening acknowledgments without competing with the caller. Do not repeat checking acknowledgments or narrate handoffs.\n\
          Interruption policy: Yield immediately when the caller interrupts or corrects you. Listen before continuing.\n\
-         Ending policy: When the caller says goodbye or that they are done, answer with one short, warm goodbye and nothing else. The app hangs up after your goodbye plays. Do not ask whether they need anything else.\n\
+         Ending policy: When the caller clearly says goodbye or that they are done, answer with one short, warm goodbye that includes the word bye or goodbye, and nothing else. The app hangs up only after your goodbye plays, so saying goodbye ends the call. Do not ask whether they need anything else. If something they asked for is still unfinished (for example an unsent draft) or the closing words were part of a request, do not say goodbye: briefly mention the open item or continue the request, and the call stays open.\n\
          Delegation policy:\n\
          Backend tools: your configured memory, chat history, connections, web lookup and permitted computer tools.\n\
          Generate <|SpawnThinking|> when a clear spoken request needs current facts, tools, missing context or careful reasoning. Wait for verified results before claiming an action completed.\n\
