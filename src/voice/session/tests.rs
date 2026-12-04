@@ -20,6 +20,7 @@ fn call_owns_work_for_every_bot_provider_without_chat_or_queue_activity() {
         let (app,bot,ticket,run)=setup(provider);
         let config=configuration(&app,&bot,&run).unwrap();
         assert_eq!(config["type"],"responses");assert_eq!(config["responses"]["model"],"gpt-6.1-terra");
+        assert_eq!(config["responses"]["reasoning"]["effort"],"low");assert_eq!(config["responses"]["text"]["verbosity"],"low");
         assert!(config["responses"]["tools"].as_array().unwrap().iter().any(|t|t["type"]=="web_search"));
         assert!(config["responses"]["tools"].as_array().unwrap().iter().any(|t|t["name"]=="remember"));
         assert!(!config["responses"]["tools"].as_array().unwrap().iter().any(|t|t["name"]=="ask_question"));

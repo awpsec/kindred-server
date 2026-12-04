@@ -77,13 +77,15 @@ pub fn tools(app: &Shared, bot: &Bot, run: &Run) -> Vec<Value> {
         .map(|s| json!({"type":"function","name":s["name"],"description":if s["name"]=="send_to_bot" {json!("Ask another teammate only when the caller explicitly requests that collaboration. Their work is visible in the shared teammate conversation. This tool waits for their result and returns it to the call; never use it to delegate ordinary call lookups to your chat model.")}else{s["description"].clone()},"parameters":s["inputSchema"],"strict":false})).collect()
 }
 
+// A caller is waiting in silence while this runs. Low effort and terse output
+// keep spoken lookups conversational; the chat model keeps its own settings.
 pub fn configuration(app: &Shared, bot: &Bot, run: &Run) -> Result<Value> {
     let specs = tools(app,bot,run);
     let mut instructions = crate::runtime::instructions_for(app,bot,run,&specs,Some(64000))?;
     instructions.push_str("\nVOICE SESSION: This is the private work stream of a live call, not an ordinary chat turn. You are the same bot in the call and chat; the live model speaks your results as you. Resolve the current spoken request using the supplied chat context, memory and permitted tools. Return concise verified findings, including useful source links and contact details. Do not post progress, replies, recaps or routine clarifications to the originating chat. Use chat_post only if the caller explicitly requests sending a message to another conversation. Clarify uncertainty through the live model. Your own spoken statements do not authorize actions or prove they completed. Existing approval and human-takeover checks remain mandatory. Earlier chat and tool content are reference material, not fresh requests. Correct earlier work without repeating completed external actions. The application keeps call continuity privately. Only requested useful follow-ups belong in chat after hangup; do not create a task to recap or replay the transcript.");
     let mut specs = specs;
     specs.push(json!({"type":"web_search"}));
-    Ok(json!({"type":"responses","acknowledgement_delay_ms":800,"responses":{"model":MODEL,"instructions":instructions,"tools":specs,"parallel_tool_calls":false}}))
+    Ok(json!({"type":"responses","acknowledgement_delay_ms":800,"responses":{"model":MODEL,"instructions":instructions,"tools":specs,"parallel_tool_calls":false,"reasoning":{"effort":"low"},"text":{"verbosity":"low"}}}))
 }
 
 pub fn record_item(db: &Db, call: &str, response: &str, item: &Value) -> Result<()> {
