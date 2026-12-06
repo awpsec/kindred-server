@@ -533,6 +533,14 @@ async fn http_auth_origin_and_takeover_are_enforced() {
     assert!(reboot.text().await.unwrap().contains("control"));
     let r = c.get(&base).send().await.unwrap();
     assert_eq!(r.headers()["cache-control"], "no-store");
+    // Built-in scripts revalidate instead of downloading on every launch; API stays no-store.
+    let script = c.get(format!("{base}/app.js")).send().await.unwrap();
+    assert_eq!(script.headers()["cache-control"], "no-cache");
+    let tag = script.headers()["etag"].to_str().unwrap().to_owned();
+    assert!(script.bytes().await.unwrap().len() > 100_000);
+    let again = c.get(format!("{base}/app.js")).header("if-none-match", &tag).send().await.unwrap();
+    assert_eq!(again.status(), 304);
+    assert_eq!(again.headers()["cache-control"], "no-cache");
     assert!(
         r.headers()["content-security-policy"]
             .to_str()

@@ -951,6 +951,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "flate2",
  "fs2",
  "futures-util",
  "image",

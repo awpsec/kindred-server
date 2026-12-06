@@ -287,11 +287,85 @@ async fn gmail_push(
         Err(_) => StatusCode::UNAUTHORIZED.into_response(),
     }
 }
+/// Built-in UI files are immutable for a given server binary. Let clients keep
+/// them and revalidate (ETag -> 304), and gzip text once per distinct body.
+/// API, update feeds and anything user-specific keep `no-store`.
+fn cacheable_asset(path: &str, method: &axum::http::Method, res: &Response) -> bool {
+    if method != axum::http::Method::GET || res.status() != StatusCode::OK || res.headers().contains_key(header::CONTENT_ENCODING) {
+        return false;
+    }
+    if ["/api/", "/updates/", "/voice", "/vnc", "/device/", "/gmail", "/slack", "/artifacts/"].iter().any(|prefix| path.starts_with(prefix)) {
+        return false;
+    }
+    let kind = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    ["text/javascript", "application/javascript", "text/css", "text/html", "image/svg+xml", "font/", "image/png", "audio/", "application/json", "application/wasm"]
+        .iter().any(|prefix| kind.starts_with(prefix))
+}
+fn compressible(kind: &str) -> bool {
+    ["text/", "application/javascript", "application/json", "image/svg+xml", "font/ttf", "application/wasm"].iter().any(|prefix| kind.starts_with(prefix))
+}
+static GZIP_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, axum::body::Bytes>>> = std::sync::OnceLock::new();
+async fn cached_asset(accepts_gzip: bool, revalidate: bool, if_none_match: Option<String>, res: Response) -> Response {
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    let tag: String = digest.as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect();
+    let etag = format!("\"{tag}\"");
+    if revalidate {
+        parts.headers.insert(header::ETAG, header::HeaderValue::from_str(&etag).unwrap());
+    }
+    parts.headers.insert(header::VARY, header::HeaderValue::from_static("Accept-Encoding"));
+    if revalidate && if_none_match.is_some_and(|value| value.split(',').any(|v| v.trim().trim_start_matches("W/") == etag)) {
+        parts.status = StatusCode::NOT_MODIFIED;
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, Body::empty());
+    }
+    let kind = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    if accepts_gzip && bytes.len() > 1024 && compressible(&kind) {
+        let cache = GZIP_CACHE.get_or_init(Default::default);
+        let cached = cache.lock().unwrap().get(&tag).cloned();
+        let gz = match cached {
+            Some(gz) => gz,
+            None => {
+                let input = bytes.clone();
+                let Ok(Ok(gz)) = tokio::task::spawn_blocking(move || {
+                    use std::io::Write;
+                    let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(input.len() / 3), flate2::Compression::new(6));
+                    encoder.write_all(&input)?;
+                    encoder.finish()
+                }).await else {
+                    return Response::from_parts(parts, Body::from(bytes));
+                };
+                let gz = axum::body::Bytes::from(gz);
+                let mut map = cache.lock().unwrap();
+                if map.len() < 256 { map.insert(tag, gz.clone()); }
+                gz
+            }
+        };
+        parts.headers.insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("gzip"));
+        parts.headers.insert(header::CONTENT_LENGTH, header::HeaderValue::from(gz.len()));
+        return Response::from_parts(parts, Body::from(gz));
+    }
+    Response::from_parts(parts, Body::from(bytes))
+}
 pub(crate) async fn headers(req: Request<Body>, next: Next) -> Response {
     let artifact_frame = req.uri().path() == "/artifact-frame.html";
+    let path = req.uri().path().to_owned();
+    let method = req.method().clone();
+    let accepts_gzip = req.headers().get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|e| e.trim().split(';').next() == Some("gzip")));
+    let if_none_match = req.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let mut res = next.run(req).await;
+    let asset = cacheable_asset(&path, &method, &res);
+    // Documents stay no-store (still compressed); their subresources revalidate.
+    let document = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
+    let revalidate = asset && !document;
+    if asset {
+        res = cached_asset(accepts_gzip, revalidate, if_none_match, res).await;
+    }
     for (key, value) in [
-        ("cache-control", "no-store"),
+        ("cache-control", if revalidate { "no-cache" } else { "no-store" }),
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", if artifact_frame { "SAMEORIGIN" } else { "DENY" }),
         ("referrer-policy", "no-referrer"),
