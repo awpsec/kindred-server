@@ -2116,6 +2116,33 @@ fn static_assets<S: Clone + Send + Sync + 'static>() -> Router<S> {
             }),
         )
         .route(
+            "/fonts/Geist-Variable.ttf",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "font/ttf")],
+                    include_bytes!("../ui/fonts/Geist-Variable.ttf").as_slice(),
+                )
+            }),
+        )
+        .route(
+            "/fonts/Geist-VariableItalic.ttf",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "font/ttf")],
+                    include_bytes!("../ui/fonts/Geist-VariableItalic.ttf").as_slice(),
+                )
+            }),
+        )
+        .route(
+            "/fonts/Geist-LICENSE.txt",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    include_str!("../ui/fonts/Geist-LICENSE.txt"),
+                )
+            }),
+        )
+        .route(
             "/fonts/Manrope-Variable.ttf",
             get(|| async {
                 (
@@ -2207,7 +2234,7 @@ mod font_assets_tests {
 
     #[tokio::test]
     async fn interface_fonts_and_licenses_are_bundled() {
-        for name in ["DMSans-Variable.ttf", "DMSans-VariableItalic.ttf", "Manrope-Variable.ttf", "DMSans-LICENSE.txt", "Manrope-LICENSE.txt"] {
+        for name in ["DMSans-Variable.ttf", "DMSans-VariableItalic.ttf", "Manrope-Variable.ttf", "Geist-Variable.ttf", "Geist-VariableItalic.ttf", "DMSans-LICENSE.txt", "Manrope-LICENSE.txt", "Geist-LICENSE.txt"] {
             let response = assets().oneshot(Request::builder().uri(format!("/fonts/{name}")).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.status(), 200, "{name}");
             let is_font = name.ends_with(".ttf");

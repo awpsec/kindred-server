@@ -635,9 +635,8 @@ where
                         let response=event["delegation"]["response_id"].as_str().context("Missing delegated response ID.")?;
                         ensure!(id.len()<=256 && response.len()<=256 && delegation_responses.len()<256,"This call reached its request limit.");
                         delegation_responses.insert(id.into(),response.into());
-                        // A session-wide silent update cancels pending automatic
-                        // acknowledgments; it does not suppress useful speech.
-                        send_upstream(&mut upstream,json!({"type":"session.thinking.append","event_id":db::id(),"delegation_id":null,"content":""})).await?;
+                        // Leave Live's automatic acknowledgement in place: a short
+                        // "one sec" beats silence while a slower lookup runs.
                     },
                     "response.event"=>{
                         ensure!(started.is_some(),"Call has not started.");
