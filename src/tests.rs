@@ -1077,3 +1077,34 @@ async fn startup_module_graph_is_served_by_the_actual_router() {
     assert!(result.status.success(), "actual module graph failed: {}", String::from_utf8_lossy(&result.stderr));
     server.abort();
 }
+
+#[tokio::test]
+async fn live_stream_signals_writes_but_not_reads() {
+    let app = app();
+    let b = bot(&app.db, "codex");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, web::router(app.clone())).into_future());
+    let c = reqwest::Client::new();
+    assert_eq!(c.get(format!("{base}/api/live")).send().await.unwrap().status(), 401);
+    let mut res = c.get(format!("{base}/api/live")).bearer_auth(&app.token).send().await.unwrap();
+    assert_eq!(res.headers()["content-type"], "text/event-stream");
+    async fn next(res: &mut reqwest::Response) -> Option<String> {
+        match tokio::time::timeout(std::time::Duration::from_millis(900), res.chunk()).await {
+            Ok(Ok(Some(bytes))) => Some(String::from_utf8(bytes.to_vec()).unwrap()),
+            _ => None,
+        }
+    }
+    assert!(next(&mut res).await.unwrap().contains("event: ready"));
+    // The app's own refresh reads must never produce a signal (no refresh loop).
+    for path in ["bots", "status", "runs", "approvals", "routines", "activity", "chats", "user-tasks", "attention", "questions", "notifications"] {
+        c.get(format!("{base}/api/{path}")).bearer_auth(&app.token).send().await.unwrap();
+    }
+    assert_eq!(next(&mut res).await, None, "reads must not signal");
+    // A visible change signals promptly.
+    let mut changed = app.db.bot(&b.id).unwrap();
+    changed.name = "Renamed".into();
+    c.put(format!("{base}/api/bots/{}", b.id)).bearer_auth(&app.token).json(&changed).send().await.unwrap();
+    assert!(next(&mut res).await.expect("write must signal").starts_with("data: "));
+    server.abort();
+}

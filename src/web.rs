@@ -135,6 +135,7 @@ pub fn router(app: Shared) -> Router {
         )
         .route("/uploads/{id}", get(download_upload).delete(remove_upload))
         .route("/notifications", get(notifications))
+        .route("/live", get(live))
         .route("/notification-target/{event}", get(notification_target))
         .route("/notification-mutes/{kind}/{id}", put(mute_notifications))
         .route("/runs/{id}/cancel", post(cancel))
@@ -773,6 +774,56 @@ async fn mute_notifications(
 ) -> Result<Json<Value>> {
     let seconds = value["seconds"].as_i64().ok_or_else(|| anyhow::anyhow!("Missing mute duration"))?;
     Ok(Json(app.db.mute_notifications(&kind, &id, seconds)?))
+}
+/// Set by `main` so open live streams end and graceful shutdown can finish.
+pub static SHUTDOWN: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> = std::sync::OnceLock::new();
+/// Server-sent change signal. It carries only a revision number, never data:
+/// clients refetch through their normal authenticated reads. Bursts (a running
+/// task writing many events) are coalesced into one signal per 120 ms.
+async fn live(State(app): State<Shared>) -> Response {
+    let changes = app.db.live_changes();
+    let shutdown = SHUTDOWN.get().cloned();
+    let started = tokio::time::Instant::now();
+    let first = format!("retry: 1500\nevent: ready\ndata: {}\n\n", *changes.borrow());
+    let stream = futures_util::stream::unfold(
+        (changes, shutdown, Some(first)),
+        move |(mut changes, mut shutdown, first)| async move {
+            if let Some(first) = first {
+                return Some((Ok::<_, std::convert::Infallible>(first), (changes, shutdown, None)));
+            }
+            // Reconnect periodically so proxies and sleeping clients never hold a dead stream.
+            if started.elapsed() > std::time::Duration::from_secs(600) {
+                return None;
+            }
+            let stop = async {
+                match shutdown.as_mut() {
+                    Some(rx) => { if *rx.borrow() { return; } let _ = rx.changed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = stop => None,
+                changed = changes.changed() => {
+                    changed.ok()?;
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    let revision = *changes.borrow_and_update();
+                    Some((Ok(format!("data: {revision}\n\n")), (changes, shutdown, None)))
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
+                    Some((Ok(": ping\n\n".to_string()), (changes, shutdown, None)))
+                }
+            }
+        },
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+            (axum::http::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
 }
 async fn notifications(
     State(app): State<Shared>,

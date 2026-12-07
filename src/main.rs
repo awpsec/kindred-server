@@ -282,6 +282,7 @@ async fn main() -> Result<()> {
                 config.public_url
             );
             let (shutdown, _) = tokio::sync::watch::channel(false);
+            let _ = web::SHUTDOWN.set(shutdown.subscribe());
             let mut servers = tokio::task::JoinSet::new();
             for listener in listeners {
                 let mut stopped = shutdown.subscribe();

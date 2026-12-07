@@ -148,7 +148,21 @@ pub struct Routine {
 pub struct Db(
     pub Mutex<Connection>,
     #[allow(dead_code)] Option<DatabaseLock>,
+    /// Revision bumped whenever something a client renders changes. `/api/live`
+    /// forwards it so open apps refresh at once instead of on their next poll.
+    pub(crate) std::sync::Arc<tokio::sync::watch::Sender<u64>>,
 );
+/// Tables whose rows the app shows. Reads, sessions, caches, settings and other
+/// bookkeeping are left out so that a client's own refresh can never cause
+/// another refresh.
+pub(crate) const LIVE_TABLES: &[&str] = &[
+    "approvals", "attachments", "bot_avatars", "bot_chat_posts", "bots", "chat_messages", "chats",
+    "checklists", "collaboration_requests", "command_jobs", "connector_artifacts", "deliverables",
+    "events", "message_progress", "message_reactions", "message_replies", "questions",
+    "queued_message_claims", "reminders", "routine_runs", "routines", "runs", "server_feed",
+    "server_messages", "server_questions", "server_reactions", "server_rooms", "steering_requests",
+    "user_message_reactions", "user_tasks", "visual_panels", "workspace_artifacts",
+];
 // Drop after the connection. Explicit unlock prevents a concurrently forked
 // subprocess from briefly retaining the lease until its close-on-exec completes.
 struct DatabaseLock(std::fs::File);
@@ -326,11 +340,22 @@ impl Db {
         crate::progress_updates::repair_task_markers(&c)?;
         crate::routine_controls::remove_archived_bot_schedules(&c)?;
         crate::chats::archive_inactive_bot_chats(&c)?;
-        let db = Self(Mutex::new(c), lock);
+        let changes = std::sync::Arc::new(tokio::sync::watch::channel(0u64).0);
+        let hook = changes.clone();
+        c.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+            if LIVE_TABLES.contains(&table) {
+                hook.send_modify(|revision| *revision = revision.wrapping_add(1));
+            }
+        }));
+        let db = Self(Mutex::new(c), lock, changes);
         if let Err(error) = db.deliver_pending_completions() {
             eprintln!("Pending chat delivery will be retried: {error}");
         }
         Ok(db)
+    }
+    /// Receiver for the live revision (see `LIVE_TABLES`).
+    pub fn live_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.2.subscribe()
     }
     pub fn bots(&self) -> Result<Vec<Bot>> {
         let c=self.0.lock().unwrap();
