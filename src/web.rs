@@ -103,6 +103,8 @@ pub fn router(app: Shared) -> Router {
         )
         .route("/bots/{id}/avatar.png", get(bot_avatar))
         .route("/bots/{id}/text", put(update_bot_text))
+        .route("/bots/{id}/memory-archive", get(memory_archive))
+        .route("/bots/{id}/memory-archive/{entry}", axum::routing::delete(remove_memory_archive))
         .route("/bot-drafts/{id}/create", post(create_drafted_bot))
         .route(
             "/workspace-imports",
@@ -531,6 +533,22 @@ async fn update_bot_text(
         .ok_or_else(|| anyhow::anyhow!("Missing previous text"))?;
     app.db.save_bot_text(&id, field, value, Some(expected))?;
     Ok(Json(app.db.bot(&id)?))
+}
+#[derive(Deserialize)]
+struct ArchiveQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    offset: i64,
+}
+async fn memory_archive(State(app): State<Shared>, Path(id): Path<String>, Query(q): Query<ArchiveQuery>) -> Result<Json<Value>> {
+    app.db.bot(&id)?;
+    Ok(Json(crate::memory_maintenance::owner_archive(&app.db, &id, &q.q, q.offset.max(0))?))
+}
+async fn remove_memory_archive(State(app): State<Shared>, Path((id, entry)): Path<(String, i64)>) -> Result<Json<Value>> {
+    app.db.bot(&id)?;
+    crate::memory_maintenance::owner_archive_remove(&app.db, &id, entry)?;
+    Ok(Json(json!({"removed":true})))
 }
 #[derive(Deserialize)]
 struct RunQuery {

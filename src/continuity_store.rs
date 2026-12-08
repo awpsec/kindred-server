@@ -624,6 +624,8 @@ pub fn budget_packet(
         "/conversation_checklists/items",
         "/conversation_reminders/items",
         "/referenced_commands/items",
+        "/bot/recalled_memory/recent",
+        "/bot/recalled_memory/relevant",
         "/bot/durable_memory",
         // Recent corrections and completion records outrank recalled history.
         // Role instructions and the compact memory prefix are never trimmed.

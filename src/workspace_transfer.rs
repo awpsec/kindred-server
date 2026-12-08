@@ -81,6 +81,7 @@ const TABLES: &[&str] = &[
     "memory_overflow",
     "memory_snapshots",
     "memory_versions",
+    "memory_archive",
     "continuity_obligations",
     "initiative_followups",
     "continuity_sessions",
@@ -322,6 +323,7 @@ impl Db {
                     | "memory_versions"
                     | "memory_overflow"
                     | "memory_snapshots"
+                    | "memory_archive"
                     | "continuity_obligations"
                     | "initiative_followups"
                     | "continuity_sessions"
@@ -367,6 +369,7 @@ impl Db {
                     | "memory_versions"
                     | "memory_overflow"
                     | "memory_snapshots"
+                    | "memory_archive"
                     | "continuity_obligations"
                     | "initiative_followups"
                     | "continuity_sessions"
@@ -427,6 +430,7 @@ impl Db {
         // packages whose snapshots were inserted after the guard trigger fired.
         tx.execute("UPDATE memory_snapshots SET invalidated=1 WHERE bot_id IN(SELECT bot_id FROM continuity_memory_guard WHERE invalidated=1)", [])?;
         tx.execute("UPDATE memory_overflow SET status='invalidated' WHERE status<>'invalidated' AND bot_id IN(SELECT bot_id FROM continuity_memory_guard WHERE invalidated=1)", [])?;
+        tx.execute("UPDATE memory_archive SET status='invalidated' WHERE status='active' AND bot_id IN(SELECT bot_id FROM continuity_memory_guard WHERE invalidated=1)", [])?;
         ensure!(tx.query_row("SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','awaiting_user','awaiting_approval','cancelling')",[],|r|r.get::<_,i64>(0))?==0,"A workspace with unfinished tasks cannot be imported");
         // Older packages infer folders from document metadata; register those too.
         crate::workspace_artifacts::migrate(&tx)?;

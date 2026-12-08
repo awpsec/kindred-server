@@ -1,13 +1,25 @@
-//! Durable memory pressure handling. Models compact only the old base; new
-//! additions stay verbatim until a later cycle. No background inference or chat.
+//! Durable memory in two tiers. Core memory (`bots.memory`) is small and goes
+//! into every owner-DM turn. The archive is unbounded, searchable and recalled
+//! by relevance. Curation moves whatever leaves core into the archive verbatim,
+//! so tightening core never discards a fact. No background inference or chat.
 use crate::db::{self, Db, Run};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-pub const PRESSURE_BYTES: usize = 48_000;
-pub const COMPACT_BYTES: usize = 40_000;
+/// Core size at which an owner-DM turn is asked to curate.
+pub const PRESSURE_BYTES: usize = 28_000;
+/// Largest core a curation may commit.
+pub const COMPACT_BYTES: usize = 20_000;
+/// Size a curation should aim for, leaving room for new core rules.
+pub const TARGET_BYTES: usize = 16_000;
 const PAGE_BYTES: usize = 8_000;
+/// Adjacent blocks leaving core are grouped into archive entries up to this size.
+const ARCHIVE_GROUP_BYTES: usize = 2_000;
+const EXCERPT_BYTES: usize = 1_500;
+const RECALL_BYTES: usize = 5_000;
+const RECENT_BYTES: usize = 2_500;
+const RECENT_SECONDS: i64 = 3 * 24 * 3600;
 
 pub fn migrate(c: &Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS memory_versions(bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,revision INTEGER NOT NULL);
@@ -48,6 +60,48 @@ pub fn migrate(c: &Connection) -> Result<()> {
       CREATE TRIGGER IF NOT EXISTS memory_draft_snapshot_closed AFTER UPDATE OF committed,invalidated ON memory_snapshots
       WHEN new.committed=1 OR new.invalidated=1
       BEGIN DELETE FROM memory_compaction_drafts WHERE snapshot_id=new.id; END;")?;
+    // The archive follows the same privacy lifecycle as the base it came from:
+    // an explicit clear or a source invalidation withdraws it, never resurrects.
+    c.execute_batch("CREATE TABLE IF NOT EXISTS memory_archive(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,body TEXT NOT NULL,origin TEXT NOT NULL,
+        source_run TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'active',replaced_by INTEGER,created INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS memory_archive_bot ON memory_archive(bot_id,status,id);
+      CREATE VIRTUAL TABLE IF NOT EXISTS memory_archive_fts USING fts5(body,content='memory_archive',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+      CREATE TRIGGER IF NOT EXISTS memory_archive_fts_insert AFTER INSERT ON memory_archive BEGIN
+        INSERT INTO memory_archive_fts(rowid,body) VALUES(new.id,new.body);
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_archive_fts_delete AFTER DELETE ON memory_archive BEGIN
+        INSERT INTO memory_archive_fts(memory_archive_fts,rowid,body) VALUES('delete',old.id,old.body);
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_archive_fts_update AFTER UPDATE OF body ON memory_archive BEGIN
+        INSERT INTO memory_archive_fts(memory_archive_fts,rowid,body) VALUES('delete',old.id,old.body);
+        INSERT INTO memory_archive_fts(rowid,body) VALUES(new.id,new.body);
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_archive_cleared AFTER UPDATE OF memory ON bots WHEN old.memory<>new.memory AND trim(new.memory)='' BEGIN
+        UPDATE memory_archive SET status='cleared' WHERE bot_id=new.id AND status='active';
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_archive_guard_insert AFTER INSERT ON continuity_memory_guard WHEN new.invalidated=1 BEGIN
+        UPDATE memory_archive SET status='invalidated' WHERE bot_id=new.bot_id AND status='active';
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_archive_guard_update AFTER UPDATE OF invalidated ON continuity_memory_guard WHEN new.invalidated=1 BEGIN
+        UPDATE memory_archive SET status='invalidated' WHERE bot_id=new.bot_id AND status='active';
+      END;")?;
+    // One-time: additions that piled up while core was full were never shown to
+    // their bot. Move them into the searchable archive instead of a huge curation.
+    // Quarantined bots keep theirs pending for reconstruction.
+    let done:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key='_memory_archive_v1')",[],|r|r.get(0))?;
+    if !done {
+        let tx=c.unchecked_transaction()?;
+        tx.execute_batch("CREATE TEMP TABLE memory_archive_move AS SELECT o.id,o.bot_id,o.body,o.source_run,o.created FROM memory_overflow o
+            WHERE o.status='pending' AND NOT EXISTS(SELECT 1 FROM continuity_memory_guard g WHERE g.bot_id=o.bot_id AND g.invalidated=1);
+          INSERT INTO memory_archive(bot_id,body,origin,source_run,status,created)
+            SELECT bot_id,body,'overflow',source_run,'active',created FROM memory_archive_move m
+            WHERE m.id=(SELECT min(id) FROM memory_archive_move d WHERE d.bot_id=m.bot_id AND d.body=m.body) ORDER BY id;
+          UPDATE memory_overflow SET status='archived' WHERE id IN(SELECT id FROM memory_archive_move);
+          DROP TABLE temp.memory_archive_move;
+          INSERT INTO settings(key,value) VALUES('_memory_archive_v1','1');")?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -100,12 +154,40 @@ pub fn editor_replaced(c: &Connection, bot: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn remember_archive(db: &Db, run: &Run, args: &Value, text: &str, mode: &str) -> Result<Value> {
+    ensure!(mode!="replace","Replace applies to core memory; use replaces=archive_id to correct an archived entry");
+    let text=text.trim();
+    ensure!(!text.is_empty(),"Memory addition must not be empty");
+    let mut c=db.0.lock().unwrap();
+    let tx=c.transaction()?;
+    valid_session(&tx,run)?;
+    let replaces=args.get("replaces").filter(|v|!v.is_null());
+    if let Some(old)=replaces {
+        // Archive ids are only visible in the owner DM, so only it can correct them.
+        ensure!(private(run),"Correcting archived memory requires your owner DM");
+        ensure!(!invalid(&tx,&run.bot_id)?,"Private memory is invalidated; save the new fact without replaces");
+        let old=old.as_i64().ok_or_else(||anyhow::anyhow!("replaces must be an archive_id"))?;
+        ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM memory_archive WHERE id=? AND bot_id=? AND status='active')",params![old,run.bot_id],|r|r.get::<_,bool>(0))?,"Archived memory {old} is unavailable");
+    }
+    let id=archive_insert(&tx,&run.bot_id,text,"remember",&run.id)?;
+    if let Some(old)=replaces.and_then(Value::as_i64) {
+        if old!=id { tx.execute("UPDATE memory_archive SET status='superseded',replaced_by=? WHERE id=? AND bot_id=?",params![id,old,run.bot_id])?; }
+    }
+    let total=archive_count(&tx,&run.bot_id)?;
+    tx.commit()?;
+    Ok(json!({"saved":true,"scope":"archive","archive_id":id,"archive_entries":total,"text":"Saved to the archive. It is searchable with memory_search and recalled automatically in your owner DM when relevant."}))
+}
+
 pub fn remember(db: &Db, run: &Run, args: &Value) -> Result<Value> {
     let proposed=args["text"].as_str().ok_or_else(||anyhow::anyhow!("Missing memory text"))?;
     ensure!(proposed.len()<=db::BOT_MEMORY_MAX_BYTES,"Each memory save is limited to 64,000 UTF-8 bytes; split larger additions into meaningful facts");
     let mode=args.get("mode").map(|v|v.as_str().unwrap_or("")).unwrap_or("legacy");
     ensure!(matches!(mode,"legacy"|"append"|"replace"),"Memory mode must be append or replace");
     ensure!(mode!="replace" || private(run),"Memory replacement requires your owner DM. Use mode=append here");
+    // Calls without a scope keep the original core behaviour.
+    let scope=args.get("scope").and_then(Value::as_str).unwrap_or("core");
+    ensure!(matches!(scope,"core"|"archive"),"Memory scope must be core or archive");
+    if scope=="archive" { return remember_archive(db,run,args,proposed,mode); }
     let mut c=db.0.lock().unwrap();
     let tx=c.transaction()?;
     valid_session(&tx,run)?;
@@ -161,8 +243,9 @@ pub fn context(db: &Db, run: &Run) -> Result<Value> {
     }
     let memory=current(&c,&run.bot_id)?;
     let (count,bytes)=stats(&c,&run.bot_id)?;
+    let archived=archive_count(&c,&run.bot_id)?;
     if memory.len()<PRESSURE_BYTES && count==0 {
-        return Ok(json!({"due":false,"memory_bytes":memory.len(),"pending_count":0}));
+        return Ok(json!({"due":false,"memory_bytes":memory.len(),"pending_count":0,"archive_entries":archived}));
     }
     let mut remaining=PAGE_BYTES;
     let mut additions=Vec::new();
@@ -172,7 +255,129 @@ pub fn context(db: &Db, run: &Run) -> Result<Value> {
         remaining-=excerpt.len();
         additions.push(json!({"id":id,"text":excerpt,"shortened":excerpt.len()<body.len()}));
     }
-    Ok(json!({"due":memory.len()>=PRESSURE_BYTES || count>0,"memory_bytes":memory.len(),"pending_count":count,"pending_bytes":bytes,"pending_additions":additions,"pending_shortened":bytes>PAGE_BYTES,"read_pending_offset":memory.len(),"compaction_needed":memory.len()>=PRESSURE_BYTES || count>0,"target_bytes":COMPACT_BYTES,"instructions":"At memory pressure, compact the old base quietly during this private turn before proceeding. Call memory_compact with no arguments, read every snapshot page with memory_read(snapshot_id,offset), then submit snapshot_id and compacted base text (aim for 32,000 UTF-8 bytes; maximum 40,000). If a draft is oversized, use its draft_id with exact edits instead of rewriting it. Preserve standing rules, preferences, prohibitions, responsibilities, attribution and newer corrections. Do not include pending additions in the submitted text; Kindred appends them verbatim. The original remains recoverable. Never alter work rules or instructions as compaction. Pending facts are already saved; read missing pending text with memory_read and do not request repetition."}))
+    Ok(json!({"due":true,"memory_bytes":memory.len(),"pending_count":count,"pending_bytes":bytes,"pending_additions":additions,"pending_shortened":bytes>PAGE_BYTES,"read_pending_offset":memory.len(),"compaction_needed":true,"archive_entries":archived,"target_bytes":TARGET_BYTES,"max_bytes":COMPACT_BYTES,"instructions":CURATE}))
+}
+
+const CURATE: &str = "Core memory is over its size. Curate it quietly during this private turn before proceeding. Call memory_compact with no arguments, read every snapshot page with memory_read(snapshot_id,offset); the snapshot includes pending additions and lists numbered blocks. Keep in core only what must shape every turn: standing rules, preferences, prohibitions, responsibilities, active commitments and key people. Remove everything else with memory_compact(snapshot_id,drop_blocks:[indices]) — engagement details, receipts, IDs, completed work and history. Removed blocks move verbatim to the searchable archive and are recalled when relevant, so nothing is lost. Use edits for small condensing; avoid rewriting the whole text. Aim for 16,000 UTF-8 bytes; maximum 20,000. Never alter work rules or role instructions as curation. Do not ask the owner to repeat facts.";
+
+fn blocks(text: &str) -> Vec<&str> {
+    text.split("\n\n").map(str::trim).filter(|b| !b.is_empty()).collect()
+}
+/// Numbered block index so curation can drop whole sections by number instead
+/// of reproducing their text. Largest first; previews are for orientation only.
+fn block_index(text: &str) -> Value {
+    let parts=blocks(text);
+    let mut rows:Vec<(usize,&str)>=parts.iter().copied().enumerate().collect();
+    rows.sort_by(|a,b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    let listed:Vec<Value>=rows.iter().take(120).map(|(i,b)| json!({"index":i,"bytes":b.len(),"preview":crate::runtime::bounded(b.lines().next().unwrap_or(""),90)})).collect();
+    json!({"count":parts.len(),"largest_first":listed,"omitted":parts.len().saturating_sub(listed.len())})
+}
+fn composed(c: &Connection, bot: &str, through: i64) -> Result<String> {
+    let mut text=current(c,bot)?;
+    for (id,body) in pending(c,bot)? { if id<=through { text=append(&text,&body); } }
+    Ok(text)
+}
+fn archive_count(c: &Connection, bot: &str) -> Result<i64> {
+    Ok(c.query_row("SELECT count(*) FROM memory_archive WHERE bot_id=? AND status='active'",[bot],|r|r.get(0))?)
+}
+fn archive_insert(c: &Connection, bot: &str, body: &str, origin: &str, run: &str) -> Result<i64> {
+    if let Some(id)=c.query_row("SELECT id FROM memory_archive WHERE bot_id=? AND status='active' AND body=?",params![bot,body],|r|r.get(0)).optional()? { return Ok(id); }
+    c.execute("INSERT INTO memory_archive(bot_id,body,origin,source_run,status,created) VALUES(?,?,?,?,'active',?)",params![bot,body,origin,run,db::now()])?;
+    Ok(c.last_insert_rowid())
+}
+const STOP: &[&str] = &["the","and","for","are","but","not","you","your","yours","with","this","that","these","those","have","has","had","was","were","will","would","can","could","should","from","they","them","their","there","then","than","what","when","where","which","who","whom","why","how","all","any","about","into","onto","just","also","been","being","does","did","done","its","our","ours","out","off","over","please","thanks","thank","okay","yes","now","one","get","got","let","lets","make","made","see","sure","want","need","new","use","via","per"];
+/// Plain words become an OR query; FTS operators in user text never reach MATCH.
+fn fts_query(text: &str) -> Option<String> {
+    let mut words:Vec<String>=Vec::new();
+    for word in text.split(|ch:char| !ch.is_alphanumeric()) {
+        let word=word.to_lowercase();
+        // Numbers are often the distinguishing part of a reference ("scan 7").
+        let short=word.chars().count()<3 && !word.chars().any(|ch| ch.is_numeric());
+        if word.is_empty() || short || STOP.contains(&word.as_str()) || words.contains(&word) { continue; }
+        words.push(word);
+        if words.len()>=24 { break; }
+    }
+    (!words.is_empty()).then(|| words.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(" OR "))
+}
+fn archive_matches(c: &Connection, bot: &str, query: &str, limit: i64, offset: i64) -> Result<Vec<(i64,i64,String,String)>> {
+    Ok(c.prepare("SELECT a.id,a.created,a.origin,a.body FROM memory_archive_fts JOIN memory_archive a ON a.id=memory_archive_fts.rowid WHERE memory_archive_fts MATCH ? AND a.bot_id=? AND a.status='active' ORDER BY bm25(memory_archive_fts),a.id DESC LIMIT ? OFFSET ?")?
+        .query_map(params![query,bot,limit,offset],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+fn excerpt(id: i64, created: i64, body: &str, budget: usize) -> Value {
+    let text=crate::runtime::bounded(body,budget.min(EXCERPT_BYTES));
+    json!({"archive_id":id,"created":created,"text":text,"shortened":text.len()<body.len()})
+}
+
+/// Archive entries relevant to the current request, plus recent saves, for an
+/// owner-DM turn. Shared rooms and quarantined memory receive nothing.
+pub fn recall(db: &Db, run: &Run) -> Result<Value> {
+    if !private(run) { return Ok(Value::Null); }
+    let c=db.0.lock().unwrap();
+    if !crate::continuity::store::session_valid(&c,&run.id)? || invalid(&c,&run.bot_id)? { return Ok(Value::Null); }
+    let total=archive_count(&c,&run.bot_id)?;
+    if total==0 { return Ok(Value::Null); }
+    let mut seen=Vec::new();
+    let mut relevant=Vec::new();
+    let mut used=0;
+    if let Some(query)=fts_query(crate::runtime::bounded(&run.prompt,4000)) {
+        for (id,created,_,body) in archive_matches(&c,&run.bot_id,&query,8,0)? {
+            if used>=RECALL_BYTES { break; }
+            let item=excerpt(id,created,&body,RECALL_BYTES-used);
+            used+=item["text"].as_str().unwrap_or("").len();
+            seen.push(id);relevant.push(item);
+        }
+    }
+    let mut recent=Vec::new();
+    let mut used=0;
+    let rows:Vec<(i64,i64,String)>=c.prepare("SELECT id,created,body FROM memory_archive WHERE bot_id=? AND status='active' AND created>=? ORDER BY id DESC LIMIT 6")?
+        .query_map(params![run.bot_id,db::now()-RECENT_SECONDS],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (id,created,body) in rows {
+        if used>=RECENT_BYTES { break; }
+        if seen.contains(&id) { continue; }
+        let item=excerpt(id,created,&body,RECENT_BYTES-used);
+        used+=item["text"].as_str().unwrap_or("").len();
+        recent.push(item);
+    }
+    Ok(json!({"archive_entries":total,"relevant":relevant,"recent":recent,"instructions":"Archived memory matched to this request and recent saves. Search more with memory_search; read a full entry with memory_read(archive_id). Archived facts are historical context: newer corrections, core memory and live state win."}))
+}
+
+/// Owner-DM search across the archive. An empty query lists the newest entries.
+pub fn search(db: &Db, run: &Run, args: &Value) -> Result<Value> {
+    let c=db.0.lock().unwrap();
+    private_valid(&c,run)?;
+    let limit=args["limit"].as_i64().unwrap_or(8).clamp(1,20);
+    let offset=args["offset"].as_i64().unwrap_or(0).max(0);
+    let query=args["query"].as_str().unwrap_or("");
+    let rows=if query.trim().is_empty() {
+        c.prepare("SELECT id,created,origin,body FROM memory_archive WHERE bot_id=? AND status='active' ORDER BY id DESC LIMIT ? OFFSET ?")?
+            .query_map(params![run.bot_id,limit,offset],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<Vec<(i64,i64,String,String)>>>()?
+    } else {
+        let Some(fts)=fts_query(query) else { return Ok(json!({"items":[],"archive_entries":archive_count(&c,&run.bot_id)?,"text":"Use distinctive words of three or more letters."})); };
+        archive_matches(&c,&run.bot_id,&fts,limit,offset)?
+    };
+    let more=rows.len() as i64==limit;
+    let items:Vec<Value>=rows.iter().map(|(id,created,origin,body)| { let mut v=excerpt(*id,*created,body,EXCERPT_BYTES); v["origin"]=json!(origin); v }).collect();
+    Ok(json!({"items":items,"next_offset":if more {Some(offset+limit)} else {None},"archive_entries":archive_count(&c,&run.bot_id)?,"instructions":"Read a shortened entry with memory_read(archive_id). Correct an entry with remember(scope=archive,replaces=archive_id). Historical context, not current authority."}))
+}
+
+/// Owner-facing archive listing for the memory editor.
+pub fn owner_archive(db: &Db, bot: &str, query: &str, offset: i64) -> Result<Value> {
+    let c=db.0.lock().unwrap();
+    let limit=50;
+    let rows=match fts_query(query) {
+        Some(fts) if !query.trim().is_empty() => archive_matches(&c,bot,&fts,limit,offset)?,
+        _ => c.prepare("SELECT id,created,origin,body FROM memory_archive WHERE bot_id=? AND status='active' ORDER BY id DESC LIMIT ? OFFSET ?")?
+            .query_map(params![bot,limit,offset],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?,
+    };
+    let more=rows.len() as i64==limit;
+    let items:Vec<Value>=rows.into_iter().map(|(id,created,origin,body)| json!({"id":id,"created":created,"origin":origin,"text":body})).collect();
+    Ok(json!({"items":items,"total":archive_count(&c,bot)?,"next_offset":if more {Some(offset+limit)} else {None}}))
+}
+/// The owner can delete an archive entry outright; it is never recalled again.
+pub fn owner_archive_remove(db: &Db, bot: &str, id: i64) -> Result<()> {
+    let c=db.0.lock().unwrap();
+    ensure!(c.execute("DELETE FROM memory_archive WHERE id=? AND bot_id=? AND status='active'",params![id,bot])?==1,"Archived memory not found");
+    Ok(())
 }
 
 fn page(text: &str, offset: usize) -> Result<Value> {
@@ -199,6 +404,13 @@ pub fn read(db: &Db, run: &Run, args: &Value) -> Result<Value> {
         return Ok(out);
     }
     private_valid(&c,run)?;
+    if let Some(id)=args["archive_id"].as_i64() {
+        ensure!(args["snapshot_id"].is_null(), "Read an archive entry or a snapshot, not both");
+        let (body,status,created,replaced_by):(String,String,i64,Option<i64>)=c.query_row("SELECT body,status,created,replaced_by FROM memory_archive WHERE id=? AND bot_id=? AND status IN ('active','superseded')",params![id,run.bot_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or_else(||anyhow::anyhow!("Archived memory is unavailable"))?;
+        let mut out=page(&body,offset(args)?)?;
+        out["archive_id"]=json!(id);out["status"]=json!(status);out["created"]=json!(created);out["replaced_by"]=json!(replaced_by);
+        return Ok(out);
+    }
     let snapshot_id=args["snapshot_id"].as_str();
     let mut text=if let Some(id)=snapshot_id {
         c.query_row("SELECT body FROM memory_snapshots WHERE id=? AND bot_id=? AND invalidated=0",params![id,run.bot_id],|r|r.get::<_,String>(0)).optional()?.ok_or_else(||anyhow::anyhow!("Memory snapshot is unavailable or invalidated"))?
@@ -221,11 +433,21 @@ pub fn snapshot(db: &Db, run: &Run) -> Result<Value> {
     let tx=c.transaction()?;
     private_valid(&tx,run)?;
     let rev=revision(&tx,&run.bot_id)?;
-    let memory=current(&tx,&run.bot_id)?;
-    let existing:Option<String>=tx.query_row("SELECT id FROM memory_snapshots WHERE bot_id=? AND revision=? AND invalidated=0",params![run.bot_id,rev],|r|r.get(0)).optional()?;
-    let id=if let Some(id)=existing {id} else {
+    let through:i64=tx.query_row("SELECT COALESCE(max(id),0) FROM memory_overflow WHERE bot_id=? AND status='pending'",[&run.bot_id],|r|r.get(0))?;
+    // Curation covers core plus every pending addition, so new facts can be
+    // condensed or archived instead of refilling core verbatim.
+    let memory=composed(&tx,&run.bot_id,through)?;
+    let existing:Option<(String,String,i64,bool)>=tx.query_row("SELECT id,body,overflow_through,committed FROM memory_snapshots WHERE bot_id=? AND revision=? AND invalidated=0",params![run.bot_id,rev],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let id=if let Some((id,body,old_through,committed))=existing {
+        // Snapshots prepared by older servers held only the base. Refresh an
+        // uncommitted one to the full text; earlier page coverage no longer counts.
+        if !committed && (body!=memory || old_through!=through) {
+            tx.execute("UPDATE memory_snapshots SET body=?,overflow_through=? WHERE id=?",params![memory,through,id])?;
+            tx.execute("DELETE FROM memory_snapshot_reads WHERE snapshot_id=?",[&id])?;
+        }
+        id
+    } else {
         let id=db::id();
-        let through:i64=tx.query_row("SELECT COALESCE(max(id),0) FROM memory_overflow WHERE bot_id=? AND status='pending'",[&run.bot_id],|r|r.get(0))?;
         tx.execute("INSERT INTO memory_snapshots(id,bot_id,revision,body,overflow_through,created) VALUES(?,?,?,?,?,?)",params![id,run.bot_id,rev,memory,through,db::now()])?;
         id
     };
@@ -235,9 +457,11 @@ pub fn snapshot(db: &Db, run: &Run) -> Result<Value> {
     out["snapshot_id"]=json!(id);
     out["pending_count"]=json!(count);
     out["pending_bytes"]=json!(bytes);
-    out["target_bytes"]=json!(32_000);
+    out["includes_pending"]=json!(true);
+    out["target_bytes"]=json!(TARGET_BYTES);
     out["max_bytes"]=json!(COMPACT_BYTES);
-    out["instructions"]=json!("Read all remaining snapshot pages with memory_read using this snapshot_id. Submit a compacted version of ONLY this base memory with memory_compact(snapshot_id,text). Preserve rules, preferences, responsibilities, corrections and attribution. Do not copy pending additions; they are appended verbatim by the server. Originals are retained for recovery.");
+    out["blocks"]=block_index(&memory);
+    out["instructions"]=json!("Read all remaining snapshot pages with memory_read using this snapshot_id. Blocks are separated by blank lines and numbered from 0. Then commit a smaller core: memory_compact(snapshot_id,drop_blocks:[indices]) removes whole blocks, optionally with edits:[{find,replace}] to condense what stays; or submit text. Removed or rewritten blocks move verbatim to the searchable archive. Keep standing rules, preferences, prohibitions, responsibilities, active commitments and key people in core.");
     tx.commit()?;
     Ok(out)
 }
@@ -250,53 +474,81 @@ pub fn compact(db: &Db, run: &Run, args: &Value) -> Result<Value> {
     ensure!(!committed,"This memory snapshot was already compacted; read the current memory before making another change");
     let read_through:i64=tx.query_row("SELECT through_bytes FROM memory_snapshot_reads WHERE snapshot_id=? AND run_id=?",params![id,run.id],|r|r.get(0)).optional()?.unwrap_or(0);
     ensure!(read_through as usize==old.len(),"Read every snapshot page before compacting; unread memory must not be discarded");
-    ensure!(revision(&tx,&run.bot_id)?==rev && current(&tx,&run.bot_id)?==old,"Memory changed after the snapshot; prepare a new snapshot and preserve the latest facts");
-    // An oversized proposal is staged privately, never substituted for memory.
-    // Small exact edits avoid repeatedly generating the entire 40 KB document.
-    let mut proposed=if let Some(text)=args.get("text") {
-        ensure!(args.get("edits").is_none() && args.get("draft_id").is_none(),"Supply text OR draft_id with edits, not both");
+    let base=current(&tx,&run.bot_id)?;
+    ensure!(revision(&tx,&run.bot_id)?==rev && composed(&tx,&run.bot_id,through)?==old,"Memory changed after the snapshot; prepare a new snapshot and preserve the latest facts");
+    let text=args.get("text").filter(|v|!v.is_null());
+    let draft=args.get("draft_id").filter(|v|!v.is_null());
+    let drops=args.get("drop_blocks").filter(|v|!v.is_null());
+    let edits=args.get("edits").filter(|v|!v.is_null());
+    let mut proposed=if let Some(text)=text {
+        ensure!(draft.is_none() && drops.is_none() && edits.is_none(),"Supply text alone, or drop_blocks/edits (optionally on a draft_id)");
         text.as_str().ok_or_else(||anyhow::anyhow!("Memory text must be a string"))?.to_owned()
     } else {
-        let draft=args["draft_id"].as_str().ok_or_else(||anyhow::anyhow!("Supply text, or draft_id with exact edits"))?;
-        let (revision,mut body):(String,String)=tx.query_row("SELECT revision,body FROM memory_compaction_drafts WHERE snapshot_id=? AND run_id=?",params![id,run.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(||anyhow::anyhow!("No draft in this run; submit compacted text first"))?;
-        ensure!(revision==draft,"Draft changed; use the latest returned draft_id");
-        let edits=args["edits"].as_array().ok_or_else(||anyhow::anyhow!("Supply edits as [{{find,replace}}]"))?;
+        ensure!(drops.is_some() || edits.is_some(),"Supply text, drop_blocks, or edits");
+        if let Some(draft)=draft {
+            let draft=draft.as_str().ok_or_else(||anyhow::anyhow!("Invalid draft_id"))?;
+            let (revision,body):(String,String)=tx.query_row("SELECT revision,body FROM memory_compaction_drafts WHERE snapshot_id=? AND run_id=?",params![id,run.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(||anyhow::anyhow!("No draft in this run; submit compacted text first"))?;
+            ensure!(revision==draft,"Draft changed; use the latest returned draft_id");
+            body
+        } else { old.clone() }
+    };
+    // Block numbers refer to the source being revised (the draft, else the snapshot).
+    if let Some(drops)=drops {
+        let drops=drops.as_array().ok_or_else(||anyhow::anyhow!("drop_blocks must be a list of block numbers"))?;
+        let parts=blocks(&proposed);
+        ensure!(!drops.is_empty() && drops.len()<=parts.len(),"List one or more block numbers to drop");
+        let mut dropped=Vec::new();
+        for value in drops {
+            let index=value.as_u64().map(|v|v as usize).filter(|v|*v<parts.len()).ok_or_else(||anyhow::anyhow!("Block number {value} is not in this text; it has {} blocks numbered from 0",parts.len()))?;
+            ensure!(!dropped.contains(&index),"Block {index} is listed twice");
+            dropped.push(index);
+        }
+        proposed=parts.iter().enumerate().filter(|(i,_)|!dropped.contains(i)).map(|(_,b)|*b).collect::<Vec<_>>().join("\n\n");
+    }
+    if let Some(edits)=edits {
+        let edits=edits.as_array().ok_or_else(||anyhow::anyhow!("Supply edits as [{{find,replace}}]"))?;
         ensure!(!edits.is_empty() && edits.len()<=20,"Use one to twenty exact edits");
         for edit in edits {
             let find=edit["find"].as_str().filter(|s|!s.is_empty()).ok_or_else(||anyhow::anyhow!("Each edit needs nonempty find text"))?;
             let replace=edit["replace"].as_str().ok_or_else(||anyhow::anyhow!("Each edit needs replacement text"))?;
-            ensure!(body.match_indices(find).count()==1,"Edit must match exactly once; include enough surrounding text");
-            body=body.replacen(find,replace,1);
-            ensure!(body.len()<=128_000,"Draft exceeds 128,000 UTF-8 bytes");
+            let count=proposed.match_indices(find).count();
+            ensure!(count==1,"Edit must match exactly once (found {count}); include enough surrounding text, or drop the whole block with drop_blocks");
+            proposed=proposed.replacen(find,replace,1);
+            ensure!(proposed.len()<=128_000,"Draft exceeds 128,000 UTF-8 bytes");
         }
-        body
-    };
+    }
     proposed=proposed.trim().to_owned();
     ensure!(!proposed.is_empty() && proposed.len()<=128_000,"Compaction draft must contain 1–128,000 UTF-8 bytes");
     if proposed.len()>COMPACT_BYTES {
         let draft_id=db::id();let bytes=proposed.len();
         tx.execute("INSERT INTO memory_compaction_drafts VALUES(?,?,?,?) ON CONFLICT(snapshot_id,run_id) DO UPDATE SET revision=excluded.revision,body=excluded.body",params![id,run.id,draft_id,proposed])?;
+        let index=block_index(&proposed);
         tx.commit()?;
-        return Ok(json!({"saved":false,"status":"needs_revision","snapshot_id":id,"draft_id":draft_id,"draft_bytes":bytes,"max_bytes":COMPACT_BYTES,"reduce_by_at_least":bytes-COMPACT_BYTES,"target_bytes":32_000,"text":"Saved memory and pending additions are unchanged. Revise this private draft with memory_compact(snapshot_id,draft_id,edits:[{find,replace}]); each find must match exactly once. Preserve rules, facts and corrections. Do not rewrite the whole draft just to fix its size. Commit happens only after all validation passes."}));
+        return Ok(json!({"saved":false,"status":"needs_revision","snapshot_id":id,"draft_id":draft_id,"draft_bytes":bytes,"max_bytes":COMPACT_BYTES,"reduce_by_at_least":bytes-COMPACT_BYTES,"target_bytes":TARGET_BYTES,"draft_blocks":index,"text":"Saved memory is unchanged. Shrink this private draft with memory_compact(snapshot_id,draft_id,drop_blocks:[indices]) using the draft's block numbers above, optionally with edits. Dropped blocks move to the archive, so drop whole sections of detail rather than trimming sentences. Commit happens only after all validation passes."}));
     }
-    ensure!(old.is_empty() || proposed.len()<old.len(),"Compaction must reduce the existing base; keep new facts in pending memory");
-    let mut merged=proposed.to_owned();
-    let mut folded=Vec::new();
-    for (pending_id,body) in pending(&tx,&run.bot_id)? {
-        if pending_id>through {break;}
-        let next=append(&merged,&body);
-        if next.len()>db::BOT_MEMORY_MAX_BYTES {break;}
-        merged=next;
-        folded.push(pending_id);
+    ensure!(old.is_empty() || proposed.len()<old.len(),"Curation must reduce core memory");
+    // Everything leaving core is archived verbatim, grouped with its neighbours.
+    let mut groups:Vec<String>=Vec::new();
+    let mut group=String::new();
+    for block in blocks(&old) {
+        if proposed.contains(block) {
+            if !group.is_empty() { groups.push(std::mem::take(&mut group)); }
+            continue;
+        }
+        if !group.is_empty() && group.len()+block.len()+2>ARCHIVE_GROUP_BYTES { groups.push(std::mem::take(&mut group)); }
+        group=append(&group,block);
     }
+    if !group.is_empty() { groups.push(group); }
+    for body in &groups { archive_insert(&tx,&run.bot_id,body,"curation",&run.id)?; }
     // Check and replacement share this transaction. The ordinary memory trigger
     // clears invalidation, so never write before checking the guard above.
-    ensure!(tx.execute("UPDATE bots SET memory=? WHERE id=? AND memory=?",params![merged,run.bot_id,old])?==1,"Memory changed while compacting");
-    for pending_id in &folded {tx.execute("UPDATE memory_overflow SET status='folded' WHERE id=? AND bot_id=? AND status='pending'",params![pending_id,run.bot_id])?;}
+    ensure!(tx.execute("UPDATE bots SET memory=? WHERE id=? AND memory=?",params![proposed,run.bot_id,base])?==1,"Memory changed while compacting");
+    let folded=tx.execute("UPDATE memory_overflow SET status='folded' WHERE bot_id=? AND status='pending' AND id<=?",params![run.bot_id,through])?;
     tx.execute("UPDATE memory_snapshots SET committed=1 WHERE id=?",[id])?;
     let (count,bytes)=stats(&tx,&run.bot_id)?;
+    let archived=archive_count(&tx,&run.bot_id)?;
     tx.commit()?;
-    Ok(json!({"saved":true,"snapshot_id":id,"memory_bytes":merged.len(),"folded_count":folded.len(),"pending_count":count,"pending_bytes":bytes,"compaction_needed":merged.len()>=PRESSURE_BYTES || count>0,"text":"Memory compacted locally. The original is recoverable; included new additions were preserved verbatim. Any remaining pending facts remain saved."}))
+    Ok(json!({"saved":true,"snapshot_id":id,"memory_bytes":proposed.len(),"folded_count":folded,"archived_blocks":groups.len(),"archive_entries":archived,"pending_count":count,"pending_bytes":bytes,"compaction_needed":proposed.len()>=PRESSURE_BYTES || count>0,"text":"Core memory curated. Everything removed from core is in the searchable archive; the original snapshot is also recoverable."}))
 }
 pub fn history(db: &Db, run: &Run, args: &Value) -> Result<Value> {
     let c=db.0.lock().unwrap();
@@ -335,6 +587,131 @@ mod tests {
         }
         out
     }
+    fn archive_bodies(db:&Db,bot:&str) -> Vec<String> {
+        db.0.lock().unwrap().prepare("SELECT body FROM memory_archive WHERE bot_id=? AND status='active' ORDER BY id").unwrap()
+            .query_map([bot],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+    fn dm_run(db:&Db,bot:&str,prompt:&str) -> Run {
+        let open:Vec<String>=db.0.lock().unwrap().prepare("SELECT id FROM runs WHERE bot_id=? AND status='running'").unwrap()
+            .query_map([bot],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        for id in open { db.finish(&id,"completed","","").unwrap(); }
+        db.queue(bot,prompt,0).unwrap();
+        db.claim_bot(bot).unwrap().unwrap()
+    }
+    #[test]
+    fn curation_drops_blocks_into_a_searchable_archive_recalled_only_in_the_owner_dm() {
+        let (db,run)=fixture();
+        let rules="== STANDING RULE ==\nNever draft a client reply without reading the thread to its last message.";
+        let detail=|n:usize| format!("== ENGAGEMENT {n} ==\nNessus scan {n} for Pioneer Bank finished; report filed under pioneer-{n}. {}","Receipt line. ".repeat(150));
+        let mut core=rules.to_owned();
+        for n in 0..14 { core=append(&core,&detail(n)); }
+        assert!(core.len()>PRESSURE_BYTES);
+        db.save_bot_text(&run.bot_id,"memory",&core,None).unwrap();
+        remember(&db,&run,&json!({"mode":"append","text":"Prefer short Monday summaries."})).unwrap();
+        assert_eq!(context(&db,&run).unwrap()["due"],true);
+        let snap=full_snapshot(&db,&run);
+        assert_eq!(snap["blocks"]["count"],16);
+        assert!(compact(&db,&run,&json!({"snapshot_id":snap["snapshot_id"],"drop_blocks":[99]})).is_err());
+        assert!(compact(&db,&run,&json!({"snapshot_id":snap["snapshot_id"],"drop_blocks":[1,1]})).is_err());
+        let result=compact(&db,&run,&json!({"snapshot_id":snap["snapshot_id"],"drop_blocks":(1..15).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(result["saved"],true);assert_eq!(result["folded_count"],0);
+        // The preference fit in core directly, as block 15, and stays there.
+        assert_eq!(db.bot(&run.bot_id).unwrap().memory,append(rules,"Prefer short Monday summaries."));
+        let archived=archive_bodies(&db,&run.bot_id);
+        assert!(archived.iter().all(|b|b.len()<=ARCHIVE_GROUP_BYTES+4000));
+        assert!(archived.join("\n\n").contains(detail(7).trim()));
+        assert!(!archived.iter().any(|b|b.contains("Never draft")));
+        let ask=dm_run(&db,&run.bot_id,"Where did the pioneer-7 report go?");
+        let recalled=recall(&db,&ask).unwrap();
+        assert!(recalled["relevant"][0]["text"].as_str().unwrap().contains("pioneer-7"));
+        let hits=search(&db,&ask,&json!({"query":"Pioneer \"OR NEAR( * pioneer-3"})).unwrap();
+        assert!(!hits["items"].as_array().unwrap().is_empty());
+        let id=hits["items"][0]["archive_id"].as_i64().unwrap();
+        assert!(read(&db,&ask,&json!({"archive_id":id})).unwrap()["memory"].as_str().unwrap().contains("Receipt line."));
+        let mut shared=ask.clone();shared.chat_id="room".into();
+        db.0.lock().unwrap().execute("UPDATE runs SET chat_id=? WHERE id=?",params![shared.chat_id,shared.id]).unwrap();
+        assert!(recall(&db,&shared).unwrap().is_null());
+        assert!(search(&db,&shared,&json!({"query":"pioneer"})).is_err());
+        assert!(read(&db,&shared,&json!({"archive_id":id})).is_err());
+    }
+    #[test]
+    fn archive_saves_work_anywhere_corrections_supersede_and_clears_withdraw_them() {
+        let (db,run)=fixture();
+        let mut shared=run.clone();shared.chat_id="room".into();
+        db.0.lock().unwrap().execute("UPDATE runs SET chat_id=? WHERE id=?",params![shared.chat_id,shared.id]).unwrap();
+        let saved=remember(&db,&shared,&json!({"scope":"archive","mode":"append","text":"Client portal moved to portal.example.test"})).unwrap();
+        assert_eq!(saved["scope"],"archive");
+        assert_eq!(db.bot(&run.bot_id).unwrap().memory,"");
+        let first=saved["archive_id"].as_i64().unwrap();
+        assert!(remember(&db,&shared,&json!({"scope":"archive","text":"Portal moved again","replaces":first})).is_err());
+        assert!(remember(&db,&shared,&json!({"scope":"archive","mode":"replace","text":"x"})).is_err());
+        let dm=dm_run(&db,&run.bot_id,"Portal moved again");
+        let second=remember(&db,&dm,&json!({"scope":"archive","text":"Client portal moved to portal2.example.test","replaces":first})).unwrap();
+        assert_eq!(archive_bodies(&db,&run.bot_id),vec!["Client portal moved to portal2.example.test".to_owned()]);
+        let old=read(&db,&dm,&json!({"archive_id":first})).unwrap();
+        assert_eq!(old["status"],"superseded");assert_eq!(old["replaced_by"],second["archive_id"]);
+        // Recent saves are recalled even when the request shares no words.
+        assert_eq!(recall(&db,&dm_run(&db,&run.bot_id,"hi")).unwrap()["recent"][0]["archive_id"],second["archive_id"]);
+        // Owner deletion removes the entry entirely.
+        let listed=owner_archive(&db,&run.bot_id,"portal2",0).unwrap();
+        assert_eq!(listed["items"].as_array().unwrap().len(),1);
+        owner_archive_remove(&db,&run.bot_id,second["archive_id"].as_i64().unwrap()).unwrap();
+        assert_eq!(owner_archive(&db,&run.bot_id,"",0).unwrap()["total"],0);
+        // An explicit clear of core withdraws the archive with it.
+        remember(&db,&dm,&json!({"scope":"archive","text":"Another detail"})).unwrap();
+        db.save_bot_text(&run.bot_id,"memory","Core",None).unwrap();
+        db.save_bot_text(&run.bot_id,"memory","",None).unwrap();
+        assert!(archive_bodies(&db,&run.bot_id).is_empty());
+        // A source invalidation quarantines the archive along with the base.
+        remember(&db,&dm,&json!({"scope":"archive","text":"Quarantined detail"})).unwrap();
+        db.0.lock().unwrap().execute("INSERT INTO continuity_memory_guard VALUES(?,1)",[&run.bot_id]).unwrap();
+        assert!(archive_bodies(&db,&run.bot_id).is_empty());
+        assert!(recall(&db,&dm_run(&db,&run.bot_id,"Quarantined detail")).unwrap().is_null());
+    }
+    #[test]
+    fn upgrade_moves_stranded_pending_additions_into_the_archive_once() {
+        let path=std::env::temp_dir().join(format!("kindred-memory-upgrade-{}.db",db::id()));
+        let db=Db::open(path.to_str().unwrap()).unwrap();
+        let worker=crate::tests::bot(&db,"codex");let quarantined=crate::tests::bot(&db,"codex");
+        {
+            let c=db.0.lock().unwrap();
+            // Quarantine first: facts saved afterwards stay pending for reconstruction.
+            c.execute("INSERT INTO continuity_memory_guard VALUES(?,1)",[&quarantined.id]).unwrap();
+            for (bot,body) in [(&worker.id,"Scan 109 stops at 05:40"),(&worker.id,"Scan 109 stops at 05:40"),(&worker.id,"Burp relaunched 10/01"),(&quarantined.id,"Needs reconstruction")] {
+                c.execute("INSERT INTO memory_overflow(bot_id,source_run,body,status,created) VALUES(?,'',?,'pending',1)",params![bot,body]).unwrap();
+            }
+            c.execute("DELETE FROM settings WHERE key='_memory_archive_v1'",[]).unwrap();
+        }
+        drop(db);
+        let db=Db::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(archive_bodies(&db,&worker.id),vec!["Scan 109 stops at 05:40".to_owned(),"Burp relaunched 10/01".to_owned()]);
+        assert_eq!(stats(&db.0.lock().unwrap(),&worker.id).unwrap().0,0);
+        assert_eq!(stats(&db.0.lock().unwrap(),&quarantined.id).unwrap().0,1);
+        assert!(archive_bodies(&db,&quarantined.id).is_empty());
+        // Later core overflow stays pending for curation; the move never repeats.
+        db.0.lock().unwrap().execute("INSERT INTO memory_overflow(bot_id,source_run,body,status,created) VALUES(?,'','Later rule','pending',2)",[&worker.id]).unwrap();
+        drop(db);
+        let db=Db::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(stats(&db.0.lock().unwrap(),&worker.id).unwrap().0,1);
+        drop(db);
+        for suffix in ["",".lock","-wal","-shm"] {let _=std::fs::remove_file(format!("{}{suffix}",path.display()));}
+    }
+    #[test]
+    fn snapshots_from_older_servers_are_refreshed_to_include_pending_before_commit() {
+        let (db,run)=fixture();
+        db.save_bot_text(&run.bot_id,"memory",&"a".repeat(63000),None).unwrap();
+        remember(&db,&run,&json!({"mode":"append","text":"Pending rule"})).unwrap();
+        let rev=revision(&db.0.lock().unwrap(),&run.bot_id).unwrap();
+        db.0.lock().unwrap().execute("INSERT INTO memory_snapshots(id,bot_id,revision,body,overflow_through,created) VALUES('legacy',?,?,?,1,0)",params![run.bot_id,rev,"a".repeat(63000)]).unwrap();
+        db.0.lock().unwrap().execute("INSERT INTO memory_snapshot_reads VALUES('legacy',?,63000)",[&run.id]).unwrap();
+        // Committing the base-only snapshot would mark the pending rule folded unseen.
+        assert!(compact(&db,&run,&json!({"snapshot_id":"legacy","text":"Short"})).is_err());
+        let snap=full_snapshot(&db,&run);
+        assert_eq!(snap["snapshot_id"],"legacy");
+        assert!(all_memory(&db,&run,json!({"snapshot_id":"legacy"})).ends_with("Pending rule"));
+        compact(&db,&run,&json!({"snapshot_id":"legacy","drop_blocks":[0]})).unwrap();
+        assert_eq!(db.bot(&run.bot_id).unwrap().memory,"Pending rule");
+    }
     #[test]
     fn overflow_is_saved_then_folded_verbatim_with_recoverable_original_and_no_chat() {
         let (db,run)=fixture();
@@ -354,8 +731,12 @@ mod tests {
         let summary="Keep the owner's rules.";
         let result=compact(&db,&run,&json!({"snapshot_id":snap["snapshot_id"],"text":summary})).unwrap();
         assert_eq!(result["folded_count"],1);
-        assert_eq!(db.bot(&run.bot_id).unwrap().memory,append(summary,&addition));
-        assert_eq!(all_memory(&db,&run,json!({"snapshot_id":snap["snapshot_id"]})),old);
+        assert_eq!(db.bot(&run.bot_id).unwrap().memory,summary);
+        // The snapshot held core plus the pending addition; both left core and
+        // are retained verbatim in the archive.
+        assert_eq!(all_memory(&db,&run,json!({"snapshot_id":snap["snapshot_id"]})),append(&old,&addition));
+        let archived=archive_bodies(&db,&run.bot_id);
+        assert!(archived.contains(&old.trim().to_owned()) && archived.contains(&addition.trim().to_owned()));
         assert_eq!(history(&db,&run,&json!({})).unwrap()["items"][0]["committed"],true);
         assert_eq!(db.0.lock().unwrap().query_row("SELECT count(*) FROM chat_messages",[],|r|r.get::<_,i64>(0)).unwrap(),messages);
         assert_eq!(db.0.lock().unwrap().query_row("SELECT count(*) FROM events",[],|r|r.get::<_,i64>(0)).unwrap(),events);
@@ -466,8 +847,9 @@ mod tests {
         let wrong=json!({"snapshot_id":snap["snapshot_id"],"draft_id":"stale","edits":edit["edits"]});
         assert!(compact(&db,&run,&wrong).is_err());
         let saved=compact(&db,&run,&edit).unwrap();assert_eq!(saved["saved"],true);
-        let memory=db.bot(&run.bot_id).unwrap().memory;assert!(memory.starts_with(fact));assert!(memory.contains("New correction must remain verbatim."));
-        assert_eq!(all_memory(&db,&run,json!({"snapshot_id":snap["snapshot_id"]})),old);
+        let memory=db.bot(&run.bot_id).unwrap().memory;assert!(memory.starts_with(fact));
+        assert!(archive_bodies(&db,&run.bot_id).iter().any(|b|b.contains("New correction must remain verbatim.")));
+        assert!(all_memory(&db,&run,json!({"snapshot_id":snap["snapshot_id"]})).starts_with(old.trim()));
         assert!(compact(&db,&run,&edit).is_err());
         assert_eq!(db.0.lock().unwrap().query_row("SELECT count(*) FROM memory_compaction_drafts",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
@@ -477,7 +859,7 @@ mod tests {
         let partial=snapshot(&db,&run).unwrap();let proposal="ü".repeat(21000);
         assert!(compact(&db,&run,&json!({"snapshot_id":partial["snapshot_id"],"text":proposal})).is_err());
         let snap=full_snapshot(&db,&run);let draft=compact(&db,&run,&json!({"snapshot_id":snap["snapshot_id"],"text":proposal})).unwrap();
-        assert_eq!(draft["draft_bytes"],42000);assert_eq!(draft["reduce_by_at_least"],2000);
+        assert_eq!(draft["draft_bytes"],42000);assert_eq!(draft["reduce_by_at_least"],42000-COMPACT_BYTES);
         remember(&db,&run,&json!({"mode":"append","text":"A newer correction"})).unwrap();
         assert!(compact(&db,&run,&json!({"snapshot_id":snap["snapshot_id"],"draft_id":draft["draft_id"],"edits":[{"find":proposal,"replace":"Rules preserved"}]})).is_err());
         assert!(all_memory(&db,&run,json!({})).contains("A newer correction"));
@@ -494,8 +876,9 @@ mod tests {
         assert_eq!(draft["saved"],false);assert_eq!(draft["reduce_by_at_least"],1);
         assert_eq!(db.bot(&run.bot_id).unwrap().memory,"x".repeat(63000));
         let result=compact(&db,&run,&json!({"snapshot_id":snap["snapshot_id"],"text":"Retained base"})).unwrap();
-        assert_eq!(result["pending_count"],1);
-        assert!(all_memory(&db,&run,json!({})).ends_with(&"y".repeat(64000)));
+        assert_eq!(result["pending_count"],0);
+        assert_eq!(all_memory(&db,&run,json!({})),"Retained base");
+        assert!(archive_bodies(&db,&run.bot_id).contains(&"y".repeat(64000)));
     }
     #[test]
     fn snapshot_and_pending_survive_restart_but_page_coverage_must_be_reestablished_for_new_run() {
@@ -522,6 +905,7 @@ mod tests {
             let (db,run)=fixture();
             db.save_bot_text(&run.bot_id,"memory",&"a".repeat(63000),None).unwrap();
             remember(&db,&run,&json!({"mode":"append","text":"b".repeat(2000)})).unwrap();
+            remember(&db,&run,&json!({"mode":"append","scope":"archive","text":"Archived engagement detail"})).unwrap();
             let snap=full_snapshot(&db,&run);
             if invalidated { db.0.lock().unwrap().execute("INSERT INTO continuity_memory_guard VALUES(?,1)",[&run.bot_id]).unwrap(); }
             db.finish(&run.id,"completed","","").unwrap();
@@ -532,12 +916,15 @@ mod tests {
             assert_eq!(revision(&destination.0.lock().unwrap(),&run.bot_id).unwrap(),rev);
             if invalidated {
                 assert!(read(&destination,&run,&json!({"snapshot_id":snap["snapshot_id"]})).is_err());
+                assert!(archive_bodies(&destination,&run.bot_id).is_empty());
                 destination.save_bot_text(&run.bot_id,"memory","Rebuilt",None).unwrap();
                 assert!(read(&destination,&run,&json!({"snapshot_id":snap["snapshot_id"]})).is_err());
                 assert_eq!(all_memory(&destination,&run,json!({})),"Rebuilt");
             } else {
                 assert_eq!(context(&destination,&run).unwrap()["pending_count"],1);
-                assert_eq!(all_memory(&destination,&run,json!({"snapshot_id":snap["snapshot_id"]})),"a".repeat(63000));
+                assert_eq!(all_memory(&destination,&run,json!({"snapshot_id":snap["snapshot_id"]})),append(&"a".repeat(63000),&"b".repeat(2000)));
+                assert_eq!(archive_bodies(&destination,&run.bot_id),vec!["Archived engagement detail".to_owned()]);
+                assert_eq!(search(&destination,&run,&json!({"query":"engagement"})).unwrap()["items"].as_array().unwrap().len(),1);
             }
         }
     }
@@ -550,8 +937,10 @@ mod tests {
         c.execute("INSERT INTO memory_overflow(bot_id,source_run,body,status,created) VALUES(?,'','Private addition','pending',0)",[&bot.id]).unwrap();
         c.execute("INSERT INTO memory_snapshots(id,bot_id,revision,body,overflow_through,created) VALUES('fixture',?,0,'Original',0,0)",[&bot.id]).unwrap();
         c.execute("INSERT INTO memory_snapshot_reads VALUES('fixture','fixture',8)",[]).unwrap();
+        archive_insert(&c,&bot.id,"Private archived detail","remember","").unwrap();
         c.execute("DELETE FROM bots WHERE id=?",[&bot.id]).unwrap();
-        for table in ["memory_versions","memory_overflow","memory_snapshots","memory_snapshot_reads"] {
+        assert_eq!(c.query_row("SELECT count(*) FROM memory_archive_fts WHERE memory_archive_fts MATCH 'archived'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        for table in ["memory_versions","memory_overflow","memory_snapshots","memory_snapshot_reads","memory_archive"] {
             assert_eq!(c.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0);
         }
     }

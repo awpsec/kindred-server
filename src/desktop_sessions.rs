@@ -113,7 +113,7 @@ pub fn uses_desktop(tool: &str, args: &serde_json::Value) -> bool {
 /// never reacquire control or treat stale coordinates as fresh evidence.
 pub fn preserves_desktop(tool: &str) -> bool {
     matches!(tool, "request_user_action" | "tool_describe" | "kindred_guide" |
-        "set_task_title" | "task_progress" | "memory_read" | "remember" |
+        "set_task_title" | "task_progress" | "memory_read" | "memory_search" | "remember" |
         "continuity_read" | "continuity_save" | "receipts_read")
 }
 pub async fn enter(app: &App, run: &Run, tool: &str) -> Result<OwnedMutexGuard<Session>> {

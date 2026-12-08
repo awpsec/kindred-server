@@ -322,6 +322,7 @@ pub fn build(
         "bot":{"id":bot.id,"name":bot.name,"role_label":bot.profile.label,"role_description":bot.profile.description,
             "role_instructions":bot.instructions,"durable_memory":crate::continuity::store::memory(&app.db,run,&bot.memory)?,
             "memory_maintenance":crate::memory_maintenance::context(&app.db,run)?,
+            "recalled_memory":crate::memory_maintenance::recall(&app.db,run)?,
             "configured_provider":bot.provider,"configured_model_selector":bot.model,"configured_reasoning_effort":bot.reasoning_effort},
         "user_identity_preferences":if private_destination {general["identity"].as_str().unwrap_or("")}else{""},
         "task":{"run_id":run.id,"created_unix_utc":run.created,"status":run.status,"trigger":trigger,"is_scheduled":is_routine,

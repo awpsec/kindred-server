@@ -179,7 +179,9 @@ for line in sys.stdin:
     assert_eq!(result, "Remembered your preference.");
     let compacted = app.db.bot(&bot.id).unwrap().memory;
     assert!(compacted.contains("never send without review"));
-    assert!(compacted.contains(&addition), "New overflow additions are retained verbatim");
+    assert!(!compacted.contains(&addition));
+    let archived:String=app.db.0.lock().unwrap().query_row("SELECT group_concat(body,char(10)) FROM memory_archive WHERE bot_id=? AND status='active'",[&bot.id],|r|r.get(0)).unwrap();
+    assert!(archived.contains(addition.trim()), "New overflow additions leave core verbatim into the archive");
     assert!(compacted.len() < 40000);
     let after_messages = app.db.0.lock().unwrap().query_row("SELECT count(*) FROM chat_messages", [], |r|r.get::<_,i64>(0)).unwrap();
     assert_eq!(before_messages + 1, after_messages, "Only the normal assistant reply is published; maintenance tools add no chat bubbles");

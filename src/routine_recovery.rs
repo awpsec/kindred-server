@@ -18,7 +18,7 @@ pub fn spent(c: &Connection, run: &str) -> Result<usize> {
 }
 // Kindred's known read tools; never trust a caller's read_only assertion.
 pub fn read_tool(name: &str) -> bool {
-    matches!(name, "kindred_guide" | "memory_read" | "receipts_read" | "apps_list" |
+    matches!(name, "kindred_guide" | "memory_read" | "memory_search" | "receipts_read" | "apps_list" |
         "connector_tools" | "codex_connector_tools" | "connector_result_read" |
         "commands_list" | "command_read" | "skills_list" | "bots_list" |
         "slack_channels" | "slack_monitors_list" | "computer_screenshot" | "tool_describe")
