@@ -324,7 +324,7 @@ pub fn respond(db: &Db, chat_id: &str, id: &str, input: &Value) -> Result<Value>
     tx.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,created) VALUES(?,'user',?,'message',?)",params![chat_id,format!("{} · {}",v["title"].as_str().unwrap_or("Workflow"),match action{"decline"=>"Declined","approve"=>"Approved for review","changes"=>"Changes requested","upload"=>"Upload approved",_=>"Time selected for invitation review"}),db::now()])?;
     let message = tx.last_insert_rowid();
     tx.execute(
-        "INSERT INTO message_replies VALUES(?,?)",
+        "INSERT INTO message_replies(message_seq,reply_to_seq) VALUES(?,?)",
         params![message, seq],
     )?;
     tx.execute(

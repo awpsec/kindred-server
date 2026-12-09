@@ -561,14 +561,37 @@ impl Db {
         request_id: Option<&str>,
         mode: &str,
     ) -> Result<Vec<String>> {
+        self.chat_send_quoted(id, prompt, mentions, files, reply_to, None, request_id, mode)
+    }
+    /// Sends a message that may reply to one selected passage of an earlier message.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_send_quoted(
+        &self,
+        id: &str,
+        prompt: &str,
+        mentions: &[String],
+        files: &[String],
+        reply_to: Option<i64>,
+        reply_excerpt: Option<&str>,
+        request_id: Option<&str>,
+        mode: &str,
+    ) -> Result<Vec<String>> {
         ensure!(matches!(mode, "steer" | "queue"), "Choose Steer or Queue");
+        let reply_excerpt = crate::message_actions::reply_excerpt(reply_excerpt)?;
+        ensure!(
+            reply_excerpt.is_none() || reply_to.is_some(),
+            "Choose the message this passage came from"
+        );
         if let Some(key) = request_id {
             ensure!(
                 uuid::Uuid::parse_str(key).is_ok(),
                 "Invalid message request ID"
             );
         }
-        let body = serde_json::to_vec(&if mode == "queue" {
+        // Older request shapes keep their digests, so retried sends stay idempotent.
+        let body = serde_json::to_vec(&if let Some(excerpt) = &reply_excerpt {
+            json!([id, prompt, mentions, files, reply_to, mode, excerpt])
+        } else if mode == "queue" {
             json!([id, prompt, mentions, files, reply_to])
         } else {
             json!([id, prompt, mentions, files, reply_to, mode])
@@ -664,8 +687,8 @@ impl Db {
         crate::uploads::bind(&tx, id, message_seq, files)?;
         if let Some(target) = reply_to {
             tx.execute(
-                "INSERT INTO message_replies VALUES(?,?)",
-                params![message_seq, target],
+                "INSERT INTO message_replies(message_seq,reply_to_seq,excerpt) VALUES(?,?,?)",
+                params![message_seq, target, reply_excerpt],
             )?;
         }
         {

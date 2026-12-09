@@ -146,13 +146,14 @@ impl Db {
             tx.execute("INSERT INTO uploads(id,name,bytes,chat_id,created) SELECT ?,name,bytes,chat_id,? FROM uploads WHERE id=?",params![id,db::now(),old])?;
             files.push(json!({"id":id,"name":name,"size":size,"mime":crate::uploads::image_mime(&prefix)}));
         }
-        let reply: Option<i64> = tx
+        let (reply, reply_excerpt): (Option<i64>, Option<String>) = tx
             .query_row(
-                "SELECT reply_to_seq FROM message_replies WHERE message_seq=?",
+                "SELECT reply_to_seq,excerpt FROM message_replies WHERE message_seq=?",
                 [seq],
-                |r| r.get(0),
+                |r| Ok((Some(r.get(0)?), r.get(1)?)),
             )
-            .optional()?;
+            .optional()?
+            .unwrap_or_default();
         for (id, _, _) in &deliveries {
             tx.execute("DELETE FROM steering_requests WHERE source_run_id=?", [id])?;
             tx.execute(
@@ -166,7 +167,7 @@ impl Db {
             "UPDATE chat_messages SET kind='withdrawn',suppressed=1 WHERE seq=?",
             [seq],
         )?;
-        let payload = json!({"text":expected,"files":files,"mentions":deliveries.iter().map(|(_,_,bot)|bot).collect::<Vec<_>>(),"reply_to":reply,"message_seq":seq,"chat_id":chat});
+        let payload = json!({"text":expected,"files":files,"mentions":deliveries.iter().map(|(_,_,bot)|bot).collect::<Vec<_>>(),"reply_to":reply,"reply_excerpt":reply_excerpt,"message_seq":seq,"chat_id":chat});
         tx.execute(
             "INSERT INTO queued_message_claims VALUES(?,?,?,?)",
             params![request, chat, seq, payload.to_string()],
@@ -271,16 +272,8 @@ impl Db {
             bytes += text.len();
             let files:Vec<Value>=tx.prepare("SELECT id,name,length(bytes) FROM uploads WHERE message_seq=? ORDER BY rowid")?
                 .query_map([message_seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"size":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<_>>()?;
-            let quote: Option<i64> = tx
-                .query_row(
-                    "SELECT reply_to_seq FROM message_replies WHERE message_seq=?",
-                    [message_seq],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let quote = quote
-                .map(|seq| crate::message_actions::quoted_message(&tx, &run.chat_id, seq))
-                .transpose()?;
+            let quote =
+                crate::message_actions::reply_for_message(&tx, &run.chat_id, message_seq)?;
             updates.push(json!({"source_run_id":source,"message_seq":message_seq,"role":"user","text":text,"files":files,"selected_reply":quote}));
         }
         if updates.is_empty() {tx.commit()?;return Ok(None);}

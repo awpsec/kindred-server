@@ -19,7 +19,48 @@ pub fn migrate(c: &Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS user_message_reactions(message_seq INTEGER PRIMARY KEY REFERENCES chat_messages(seq),emoji TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS message_replies(message_seq INTEGER PRIMARY KEY REFERENCES chat_messages(seq),reply_to_seq INTEGER NOT NULL REFERENCES chat_messages(seq));
       CREATE TABLE IF NOT EXISTS run_message_sources(run_id TEXT PRIMARY KEY REFERENCES runs(id),message_seq INTEGER NOT NULL REFERENCES chat_messages(seq));")?;
+    // A reply may name one passage of the quoted message, chosen by selecting text.
+    let columns: Vec<String> = c
+        .prepare("PRAGMA table_info(message_replies)")?
+        .query_map([], |r| r.get(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !columns.iter().any(|name| name == "excerpt") {
+        c.execute("ALTER TABLE message_replies ADD COLUMN excerpt TEXT", [])?;
+    }
     Ok(())
+}
+
+pub const EXCERPT_LIMIT: usize = 2000;
+
+/// Normalizes a selected passage. Empty selections mean an ordinary whole-message reply.
+pub fn reply_excerpt(text: Option<&str>) -> Result<Option<String>> {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    ensure!(
+        text.chars().count() <= EXCERPT_LIMIT,
+        "The selected passage is too long. Select up to {EXCERPT_LIMIT} characters."
+    );
+    Ok(Some(text.to_string()))
+}
+
+/// The quote a sent message replies to, with the passage the user selected, if any.
+pub fn reply_for_message(c: &Connection, chat: &str, message_seq: i64) -> Result<Option<Value>> {
+    let reply: Option<(i64, Option<String>)> = c
+        .query_row(
+            "SELECT reply_to_seq,excerpt FROM message_replies WHERE message_seq=?",
+            [message_seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((target, excerpt)) = reply else {
+        return Ok(None);
+    };
+    let mut quote = quoted_message(c, chat, target)?;
+    if let Some(excerpt) = excerpt.filter(|e| !e.trim().is_empty()) {
+        quote["excerpt"] = json!(excerpt);
+    }
+    Ok(Some(quote))
 }
 
 pub fn quoted_message(c: &Connection, chat: &str, seq: i64) -> Result<Value> {
@@ -110,18 +151,19 @@ impl Db {
                 .unwrap()
                 .push(json!({"user":true,"emoji":emoji}));
         }
-        let target: Option<(String,i64)>=c.query_row("SELECT m.chat_id,r.reply_to_seq FROM message_replies r JOIN chat_messages m ON m.seq=r.message_seq WHERE r.message_seq=?",[seq],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((chat, target)) = target {
-            row["reply_to"] = quoted_message(&c, &chat, target)?;
+        let chat: Option<String>=c.query_row("SELECT m.chat_id FROM message_replies r JOIN chat_messages m ON m.seq=r.message_seq WHERE r.message_seq=?",[seq],|r|r.get(0)).optional()?;
+        if let Some(quote) = chat.map(|chat| reply_for_message(&c, &chat, seq)).transpose()?.flatten() {
+            row["reply_to"] = quote;
         }
         Ok(())
     }
     pub fn quoted_context_for_run(&self, run: &Run) -> Result<Option<Value>> {
         let c = self.0.lock().unwrap();
-        let target: Option<i64>=c.query_row("SELECT p.reply_to_seq FROM run_message_sources s JOIN message_replies p ON p.message_seq=s.message_seq JOIN chat_messages m ON m.seq=s.message_seq WHERE s.run_id=? AND m.chat_id=?",params![run.id,run.chat_id],|r|r.get(0)).optional()?;
-        target
-            .map(|seq| quoted_message(&c, &run.chat_id, seq))
-            .transpose()
+        let source: Option<i64>=c.query_row("SELECT s.message_seq FROM run_message_sources s JOIN message_replies p ON p.message_seq=s.message_seq JOIN chat_messages m ON m.seq=s.message_seq WHERE s.run_id=? AND m.chat_id=?",params![run.id,run.chat_id],|r|r.get(0)).optional()?;
+        Ok(source
+            .map(|seq| reply_for_message(&c, &run.chat_id, seq))
+            .transpose()?
+            .flatten())
     }
 }
 
@@ -257,6 +299,58 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn a_reply_can_name_one_selected_passage() {
+        let app = app();
+        let a = bot(&app.db, "codex");
+        let chat = Chat {
+            bot_only: false,
+            description: String::new(),
+            id: db::id(),
+            name: "Passage check".into(),
+            members: vec![a.id.clone()],
+            archived: false,
+            pinned: false,
+            last_message: None,
+        };
+        app.db.save_chat(&chat).unwrap();
+        let source = message(
+            &app.db,
+            &chat.id,
+            &a.id,
+            "Northwind is waiting on legal.\n\nAcme signed the renewal on Tuesday.",
+        );
+        let passage = "Acme signed the renewal on Tuesday.";
+        let run_id = app
+            .db
+            .chat_send_quoted(&chat.id, "Who signed it?", &[], &[], Some(source), Some(passage), None, "queue")
+            .unwrap()
+            .remove(0);
+        let run = app.db.run(&run_id).unwrap();
+        let quote = app.db.quoted_context_for_run(&run).unwrap().unwrap();
+        assert_eq!(quote["seq"], source);
+        assert_eq!(quote["excerpt"], passage);
+        let context: Value = serde_json::from_str(
+            runtime::instructions(&app, &a, &run).unwrap().rsplit_once('\n').unwrap().1,
+        )
+        .unwrap();
+        assert_eq!(context["selected_reply"]["excerpt"], passage);
+        let posted = app.db.chat_messages(&chat.id).unwrap().pop().unwrap();
+        assert_eq!(posted["reply_to"]["excerpt"], passage);
+        // Whole-message replies are unchanged and carry no excerpt.
+        let plain = app
+            .db
+            .chat_send_message(&chat.id, "Thanks", &[], &[], Some(source))
+            .unwrap()
+            .remove(0);
+        let plain = app.db.quoted_context_for_run(&app.db.run(&plain).unwrap()).unwrap().unwrap();
+        assert!(plain.get("excerpt").is_none());
+        // A passage needs its message, and stays bounded.
+        assert!(app.db.chat_send_quoted(&chat.id, "Hm", &[], &[], None, Some(passage), None, "queue").is_err());
+        let long = "x".repeat(EXCERPT_LIMIT + 1);
+        assert!(app.db.chat_send_quoted(&chat.id, "Hm", &[], &[], Some(source), Some(&long), None, "queue").is_err());
+    }
+
     #[test]
     fn user_reactions_coexist_with_bot_reactions_and_survive_restart_with_reply_links() {
         let file = std::env::temp_dir().join(format!("kindred-message-actions-{}.db", db::id()));
