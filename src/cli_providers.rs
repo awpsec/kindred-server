@@ -214,6 +214,11 @@ async fn run_child_context(app:&App,bot:&Bot,run:&Run,mut child:tokio::process::
     let mut ready = false;
     let mut text = String::new();
     let mut final_reply = String::new();
+    // After Kindred tells the model to stop for a steered message, its closing
+    // words only hand over the turn ("your message is landing"). Keep them out
+    // of the chat; post them only if no follow-up turn actually starts.
+    let mut yielding = false;
+    let mut held: Vec<String> = Vec::new();
     let mut calls = HashSet::new();
     let mut connector_tools: HashMap<String, String> = HashMap::new();
     let mut connector_rows: Vec<Value> = Vec::new();
@@ -341,6 +346,11 @@ async fn run_child_context(app:&App,bot:&Bot,run:&Run,mut child:tokio::process::
                 }
                 text.push_str(part);
                 final_reply = part.to_owned();
+                if yielding {
+                    held.push(part.to_owned());
+                    app.db.event(&run.id, "yield_note", json!({"text":part}))?;
+                    continue;
+                }
                 // The CLI bridge has no native phase field. Its verified complete
                 // frame identifies the final reply; until then these are updates.
                 app.db.event(&run.id, "assistant", json!({"text":part,"phase":"commentary"}))?;
@@ -469,6 +479,7 @@ async fn run_child_context(app:&App,bot:&Bot,run:&Run,mut child:tokio::process::
                 crate::provider_retry::check_tool_budget(app, run)?;
                 let mut result = if name != "set_task_title" && app.db.user_turn_waiting(run)? {
                     app.db.event(&run.id,"user_update_boundary",json!({"tool":name,"call_id":id,"action_started":false}))?;
+                    yielding = true;
                     json!({"failed":true,"text":"This tool was not executed: the user sent a new message. End this conversational turn now without further tools or a completion claim. Kindred will deliver the exact message as the next user turn in this same session. Preserve completed actions and continue only work consistent with that message."})
                 } else {
                     runtime::call_tool(app, bot, run, name, frame["args"].clone())
@@ -486,6 +497,8 @@ async fn run_child_context(app:&App,bot:&Bot,run:&Run,mut child:tokio::process::
                 // actual result, then ask for the safe boundary immediately.
                 if app.db.user_turn_waiting(run)? {
                     result["kindred_turn_control"] = json!({"yield_for_user_message":true,"instruction":"End this conversational turn now. A user update will follow through the user channel; do not start more tools or repeat the completed tool."});
+                    // Naming the task is not work; its following words still answer.
+                    yielding = name != "set_task_title";
                 }
                 crate::pi::send(
                     &mut input,
@@ -497,10 +510,16 @@ async fn run_child_context(app:&App,bot:&Bot,run:&Run,mut child:tokio::process::
                 let input_id=runtime::string(&frame,"input_id")?;
                 ensure!(!(input_id=="initial"&&initial_boundary),"Repeated subscription initial completion");initial_boundary=true;
                 ensure!(input_id==followup_offer.as_deref().unwrap_or("initial"),"Unmatched subscription follow-up completion");
-                crate::progress_updates::finish_message(&app.db,&run.id,&final_reply)?;
+                let yielded=std::mem::take(&mut held);yielding=false;
+                if yielded.is_empty(){crate::progress_updates::finish_message(&app.db,&run.id,&final_reply)?;}
                 if let Some(offer)=followup_offer.take(){app.db.complete_followup_turn(run,&offer)?;}
                 ensure!(!app.account_disabled(),"This account is disabled");
                 let offer=app.db.offer_followups(run)?;
+                if offer.is_none()&&!yielded.is_empty(){
+                    // The steered message did not arrive after all; nothing replaces these words.
+                    for part in &yielded {app.db.event(&run.id,"assistant",json!({"text":part,"phase":"commentary"}))?;}
+                    crate::progress_updates::finish_message(&app.db,&run.id,&final_reply)?;
+                }
                 let decision=if let Some(offer)=&offer {
                     let attached=crate::attachment_input::prepare(app,run,&crate::attachment_input::offer_files(offer),bot.provider=="claude-code").await;
                     json!({"type":"turn_decision","id":format!("turn-{input_id}"),"offer_id":offer["id"],"prompt":attached.prompt(&crate::conversation_updates::followup_prompt(offer)?),"images":attached.images})
@@ -511,6 +530,7 @@ async fn run_child_context(app:&App,bot:&Bot,run:&Run,mut child:tokio::process::
             }
             "complete" if ready => {
                 ensure!(followup_offer.is_none(),"Follow-up turn did not complete");
+                for part in std::mem::take(&mut held) {app.db.event(&run.id,"assistant",json!({"text":part,"phase":"commentary"}))?;}
                 crate::provider_inbox::verify_success(&app.db, run)?;
                 ensure!(
                     connector_calls.is_empty(),
@@ -690,6 +710,7 @@ s=read();send({'type':'ready','protocol':1,'provider':s['provider'],'model':s['m
 send({'type':'tool_call','id':'stale-action','name':'memory_read','args':{}})
 r=read();assert r['result']['failed'] and r['result']['kindred_turn_control']['yield_for_user_message']
 assert 'Corrected assignment' not in json.dumps(r)
+send({'type':'assistant','text':'Holding here, your next message is landing.'})
 send({'type':'turn_complete','input_id':'initial'})
 d=read();assert 'Corrected assignment' in d['prompt'] and 'Old assignment' not in d['prompt']
 send({'type':'tool_call','id':'current-action','name':'memory_read','args':{}})
@@ -697,7 +718,7 @@ r=read();assert 'kindred_turn_control' not in r['result']
 send({'type':'assistant','text':'Correction handled'})
 send({'type':'turn_complete','input_id':d['offer_id']})
 assert read()['finish']
-send({'type':'complete','output':'Correction handled'})
+send({'type':'complete','output':'Holding here, your next message is landing.\nCorrection handled'})
 "#;
             let child=tokio::process::Command::new("python3").args(["-u","-c",script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn().unwrap();
             assert_eq!(run_child(&app,&bot,&run,child).await.unwrap(),"Correction handled");
@@ -707,6 +728,11 @@ send({'type':'complete','output':'Correction handled'})
             assert_eq!(events.iter().filter(|e|e["kind"]=="user_followups").count(),1);
             assert_eq!(events.iter().filter(|e|e["kind"]=="tool_started" && e["body"]["tool"]=="memory_read").count(),1);
             assert_eq!(events.iter().filter(|e|e["kind"]=="user_update_boundary").count(),1);
+            // The hand-over line stays out of the chat; the real answer is posted.
+            let rows=app.db.chat_messages(&run.chat_id).unwrap();
+            assert!(!rows.iter().any(|m|m["text"].as_str().is_some_and(|t|t.contains("landing"))));
+            assert!(rows.iter().any(|m|m["text"]=="Correction handled"));
+            assert_eq!(events.iter().filter(|e|e["kind"]=="yield_note").count(),1);
         }
     }
     #[tokio::test]

@@ -857,6 +857,12 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+    /// User messages steered into this run. A draft request there still
+    /// holds an email send for review, like one in the original request.
+    pub fn steered_texts(&self, run: &str) -> Result<Vec<String>> {
+        let bodies:Vec<String>=self.0.lock().unwrap().prepare("SELECT body FROM events WHERE run_id=? AND kind='followup_offered'")?.query_map([run],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(bodies.iter().filter_map(|b|serde_json::from_str::<Value>(b).ok()).flat_map(|b|b["messages"].as_array().cloned().unwrap_or_default()).filter_map(|m|m["text"].as_str().map(str::to_owned)).collect())
+    }
     pub fn events(&self, run: &str) -> Result<Vec<Value>> {
         Ok(self.0.lock().unwrap().prepare("SELECT seq,kind,body,created FROM events WHERE run_id=? ORDER BY seq LIMIT 1000")?.query_map([run], |r| {
             let body: String=r.get(2)?; Ok(json!({"seq":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"body":serde_json::from_str::<Value>(&body).unwrap_or(Value::Null),"created":r.get::<_,i64>(3)?}))

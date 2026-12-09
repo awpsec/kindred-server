@@ -1320,6 +1320,20 @@ mod tests {
         assert!(update(&app,&id,&json!({"action":"approve","revision":rev})).is_err());
     }
 
+    #[tokio::test]
+    async fn a_draft_request_steered_into_a_run_still_holds_email_for_review() {
+        let (app, bot, run, args, id) = fixture();
+        let rev = pending(&app, &run, &args);
+        update(&app,&id,&json!({"action":"approve","revision":rev,"choice":"always_allow_email"})).unwrap();
+        let quick=|| tokio::time::timeout(std::time::Duration::from_millis(400), crate::runtime::approve_required(&app, &bot, &run, "claude_connector", &args, false));
+        // Allowed without asking: the original request was a plain send.
+        assert!(quick().await.unwrap().unwrap());
+        let source = app.db.chat_send(&run.chat_id, "Actually draft a reply to Bob first", &[]).unwrap().remove(0);
+        app.db.request_steering(&source, &run.id).unwrap();
+        app.db.offer_followups(&run).unwrap().unwrap();
+        // Now the send waits for the person's review instead of going out.
+        assert!(quick().await.is_err());
+    }
     #[test]
     fn email_permission_is_send_only_and_scoped_and_revocation_wins() {
         let (app, bot, run, args, id) = fixture();

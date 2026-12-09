@@ -724,7 +724,9 @@ pub async fn approve_required(
     ensure!(crate::initiative::active(&app.db.0.lock().unwrap(), &run.id)?, "Initiative was turned off or stopped, or its commitment or source changed. This action was not executed.");
     ensure!(!app.db.pushed_followups_pending(&run.id)?, "The user pushed a new message. Finish this response now to receive it before starting another action. This call was not executed.");
     let force = force || (crate::connector_artifacts::email_send(args)
-        && (crate::connector_artifacts::email_review_requested(&run.prompt) || crate::work_rules::coordinator_round(&app.db, run)?));
+        && (crate::connector_artifacts::email_review_requested(&run.prompt)
+            || app.db.steered_texts(&run.id)?.iter().any(|t| crate::connector_artifacts::email_review_requested(t))
+            || crate::work_rules::coordinator_round(&app.db, run)?));
     // Resolve on every action so live preference changes also affect an existing run.
     let connector_override = if matches!(
         tool,
