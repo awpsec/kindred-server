@@ -66,11 +66,25 @@ def update_tailnet_firewall(config=Path('/etc/nftables.conf')):
         run(['nft', 'insert', 'rule', 'inet', 'kindred', 'output', rule])
 
 
-def guest(root=Path('/opt/kindred/providers')):
+def reported_version(executable):
+    try:
+        output = subprocess.run([str(executable), '--version'], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=15).stdout
+    except Exception:
+        return ''
+    found = re.search(r'[0-9]+(?:\.[0-9]+)+', output)
+    return found.group(0) if found else ''
+
+
+def claude(root=Path('/opt/kindred/providers')):
     root.mkdir(parents=True, exist_ok=True)
+    info = metadata('https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest')
+    current = root / 'claude-current'
+    if info.get('version') and current.exists() and reported_version(current) == info['version']:
+        print('Claude Code ' + info['version'] + ' is already current')
+        return
     with tempfile.TemporaryDirectory(prefix='.update-', dir=root) as directory:
         stage = Path(directory)
-        info = metadata('https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest')
         dist = info['dist']
         if not dist['tarball'].startswith('https://registry.npmjs.org/'):
             raise ValueError('Unexpected Claude package source')
@@ -82,30 +96,47 @@ def guest(root=Path('/opt/kindred/providers')):
             entries = [m for m in archive.getmembers() if m.isfile() and m.name.endswith('/claude')]
             if len(entries) != 1:
                 raise ValueError('Claude executable missing')
-            claude = stage / 'claude'
-            claude.write_bytes(archive.extractfile(entries[0]).read())
-            claude.chmod(0o755)
-        run([claude, '--version'])
-        # Build the venv at its permanent location: script shebangs are absolute.
-        version = metadata('https://pypi.org/pypi/kimi-cli/json')['info']['version']
-        if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)+', version):
-            raise ValueError('Expected a stable Kimi release')
-        kimi = root / ('kimi-update-' + version)
-        existing = kimi.exists()
-        try:
-            if not existing:
-                run([sys.executable, '-m', 'venv', kimi])
-                run([kimi / 'bin/python', '-m', 'pip', 'install', '--disable-pip-version-check', '--index-url', 'https://pypi.org/simple', 'kimi-cli==' + version])
-            run([kimi / 'bin/kimi', '--version'])
-        except Exception:
-            if not existing:
-                shutil.rmtree(kimi, ignore_errors=True)
-            raise
-        destination = root / ('claude-update-' + hashlib.sha256(claude.read_bytes()).hexdigest()[:20])
+            executable = stage / 'claude'
+            executable.write_bytes(archive.extractfile(entries[0]).read())
+            executable.chmod(0o755)
+        run([executable, '--version'])
+        destination = root / ('claude-update-' + hashlib.sha256(executable.read_bytes()).hexdigest()[:20])
         if not destination.exists():
-            os.replace(claude, destination)
-        switch(root / 'claude-current', destination)
-        switch(root / 'kimi-current', kimi)
+            os.replace(executable, destination)
+        switch(current, destination)
+
+
+def kimi(root=Path('/opt/kindred/providers')):
+    root.mkdir(parents=True, exist_ok=True)
+    # Build the venv at its permanent location: script shebangs are absolute.
+    version = metadata('https://pypi.org/pypi/kimi-cli/json')['info']['version']
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)+', version):
+        raise ValueError('Expected a stable Kimi release')
+    release = root / ('kimi-update-' + version)
+    existing = release.exists()
+    try:
+        if not existing:
+            run([sys.executable, '-m', 'venv', release])
+            run([release / 'bin/python', '-m', 'pip', 'install', '--disable-pip-version-check', '--index-url', 'https://pypi.org/simple', 'kimi-cli==' + version])
+        run([release / 'bin/kimi', '--version'])
+    except Exception:
+        if not existing:
+            shutil.rmtree(release, ignore_errors=True)
+        raise
+    switch(root / 'kimi-current', release)
+
+
+def guest(root=Path('/opt/kindred/providers')):
+    # Providers are independent: one upstream failure keeps only that
+    # provider's previous verified release.
+    failures = []
+    for update in (claude, kimi):
+        try:
+            update(root)
+        except Exception as error:
+            failures.append(error)
+    if failures:
+        raise failures[0]
 
 
 def pi(current):
@@ -154,6 +185,12 @@ if __name__ == '__main__':
     if sys.argv[1] == 'guest':
         update_tailnet_firewall()
         guest()
+    elif sys.argv[1] == 'firewall':
+        update_tailnet_firewall()
+    elif sys.argv[1] == 'claude':
+        claude()
+    elif sys.argv[1] == 'kimi':
+        kimi()
     elif sys.argv[1] == 'pi':
         pi(Path(sys.argv[2]))
     else:

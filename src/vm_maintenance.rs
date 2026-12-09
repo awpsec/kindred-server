@@ -29,6 +29,12 @@ pub struct State {
     pub error: String,
     #[serde(default)]
     pub detail: String,
+    /// Per-provider results of the latest attempt: {id,status,version?,error?}.
+    #[serde(default)]
+    pub items: Value,
+    /// Why a queued manual update has not started yet.
+    #[serde(default)]
+    pub waiting: String,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct RuntimeDelivery {
@@ -75,6 +81,9 @@ pub fn migrate(c: &Connection) -> Result<()> {
     if !c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('vm_maintenance') WHERE name='runtime_delivery')", [], |r| r.get::<_,bool>(0))? {
         c.execute("ALTER TABLE vm_maintenance ADD COLUMN runtime_delivery TEXT NOT NULL DEFAULT ''", [])?;
     }
+    if !c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('vm_maintenance') WHERE name='items')", [], |r| r.get::<_,bool>(0))? {
+        c.execute("ALTER TABLE vm_maintenance ADD COLUMN items TEXT NOT NULL DEFAULT ''", [])?;
+    }
     Ok(())
 }
 pub fn busy(c: &Connection) -> Result<bool> {
@@ -87,7 +96,11 @@ pub fn busy(c: &Connection) -> Result<bool> {
 pub fn state(db: &Db) -> Result<State> {
     let c=db.0.lock().unwrap();
     let runtime_delivery=runtime_record(&c)?;
-    Ok(c.query_row("SELECT enabled,phase,job_id,attempted,finished,last_success,next_check,reboot_recommended,error,requested,detail FROM vm_maintenance WHERE id=1",[],|r|Ok(State {runtime_delivery:runtime_delivery.clone(),detail:r.get(10)?,requested:r.get(9)?,enabled:r.get(0)?,phase:r.get(1)?,job_id:r.get(2)?,attempted:r.get(3)?,finished:r.get(4)?,last_success:r.get(5)?,next_check:r.get(6)?,reboot_recommended:r.get(7)?,error:r.get(8)?}))?)
+    let mut value=c.query_row("SELECT enabled,phase,job_id,attempted,finished,last_success,next_check,reboot_recommended,error,requested,detail,items FROM vm_maintenance WHERE id=1",[],|r|Ok(State {runtime_delivery:runtime_delivery.clone(),detail:r.get(10)?,requested:r.get(9)?,enabled:r.get(0)?,phase:r.get(1)?,job_id:r.get(2)?,attempted:r.get(3)?,finished:r.get(4)?,last_success:r.get(5)?,next_check:r.get(6)?,reboot_recommended:r.get(7)?,error:r.get(8)?,items:serde_json::from_str(&r.get::<_,String>(11)?).unwrap_or(Value::Null),waiting:String::new()}))?;
+    if value.requested && !matches!(value.phase.as_str(),"starting"|"updating"|"checking"|"rebooting") {
+        value.waiting=waiting_reason(&c,db::now())?.unwrap_or_default().into();
+    }
+    Ok(value)
 }
 pub fn available(db: &Db) -> Result<()> {
     ensure!(
@@ -111,6 +124,47 @@ pub fn touch(c: &Connection) -> Result<()> {
 fn idle(c: &Connection, now: i64, manual: bool) -> Result<bool> {
     Ok(!crate::workspace_transfer::frozen(c)? && !c.query_row("SELECT EXISTS(SELECT 1 FROM command_jobs WHERE status IN ('starting','running')) OR EXISTS(SELECT 1 FROM runs WHERE status IN ('queued','running','awaiting_user','awaiting_approval','cancelling')) OR EXISTS(SELECT 1 FROM screens WHERE takeover=1 OR quiet_until>?1) OR EXISTS(SELECT 1 FROM settings WHERE (key IN ('takeover','_account_disabled') AND value='true') OR (key='quiet_until' AND CAST(value AS INTEGER)>?1)) OR EXISTS(SELECT 1 FROM events WHERE created>?2) OR EXISTS(SELECT 1 FROM runs WHERE created>?2)",params![now,if manual { i64::MAX } else { now-IDLE }],|r|r.get::<_,bool>(0))?)
 }
+/// The first condition holding back a manual update, in the words the user can act on.
+fn waiting_reason(c: &Connection, now: i64) -> Result<Option<&'static str>> {
+    if crate::workspace_transfer::frozen(c)? {return Ok(Some("Waiting for the workspace transfer to finish."));}
+    let checks: [(&str, &'static str); 5] = [
+        ("SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('awaiting_user','awaiting_approval'))", "Waiting for a task that needs your answer or approval. Answer or stop it to update now."),
+        ("SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('queued','running','cancelling'))", "Waiting for running tasks to finish."),
+        ("SELECT EXISTS(SELECT 1 FROM command_jobs WHERE status IN ('starting','running'))", "Waiting for a running command to finish."),
+        ("SELECT EXISTS(SELECT 1 FROM screens WHERE takeover=1) OR EXISTS(SELECT 1 FROM settings WHERE key='takeover' AND value='true')", "Waiting while you control the computer. Return control to update."),
+        ("SELECT EXISTS(SELECT 1 FROM screens WHERE quiet_until>?1) OR EXISTS(SELECT 1 FROM settings WHERE key='quiet_until' AND CAST(value AS INTEGER)>?1)", "Waiting for quiet time on the computer to end."),
+    ];
+    for (query, reason) in checks {
+        let held: bool = if query.contains("?1") {c.query_row(query,[now],|r|r.get(0))?} else {c.query_row(query,[],|r|r.get(0))?};
+        if held {return Ok(Some(reason));}
+    }
+    Ok(None)
+}
+const ITEM_IDS: [&str; 6] = ["codex", "claude", "kimi", "network", "linux", "pi"];
+/// Guest-reported results are untrusted display data: fixed ids, bounded text.
+fn valid_items(value: &Value) -> Result<()> {
+    let items = value.as_array().ok_or_else(|| anyhow::anyhow!("Invalid update results"))?;
+    ensure!(items.len() <= 12, "Too many update results");
+    for item in items {
+        let object = item.as_object().ok_or_else(|| anyhow::anyhow!("Invalid update result"))?;
+        ensure!(object.keys().all(|key| matches!(key.as_str(), "id" | "status" | "version" | "error")), "Unexpected update result field");
+        ensure!(item["id"].as_str().is_some_and(|id| ITEM_IDS.contains(&id)), "Unknown update result");
+        ensure!(matches!(item["status"].as_str(), Some("updated" | "current" | "failed")), "Unknown update result status");
+        for (name, limit) in [("version", 40), ("error", 320)] {
+            if let Some(text) = item.get(name) {
+                ensure!(text.as_str().is_some_and(|text| text.chars().count() <= limit && !text.chars().any(char::is_control)), "Invalid update result text");
+            }
+        }
+    }
+    Ok(())
+}
+/// Server-side results (Pi) survive the guest replacing its own list.
+fn merged_items(saved: &str, guest: &Value) -> Value {
+    let mut merged: Vec<Value> = serde_json::from_str::<Value>(saved).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+        .into_iter().filter(|item| item["id"] == "pi").collect();
+    merged.extend(guest.as_array().cloned().unwrap_or_default().into_iter().filter(|item| item["id"] != "pi"));
+    Value::Array(merged)
+}
 fn due(db: &Db, now: i64, reserve: bool) -> Result<bool> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction()?;
@@ -133,7 +187,7 @@ fn due(db: &Db, now: i64, reserve: bool) -> Result<bool> {
     let ready = manual
         || (now - since >= IDLE && (attempted == 0 || now - attempted >= INTERVAL) && now >= next);
     if ready && reserve {
-        tx.execute("UPDATE vm_maintenance SET phase='starting',job_id=?,previous_attempt=attempted,attempted=?,next_check=?,error='',detail='Updating server providers…',idle_since=0 WHERE id=1",params![db::id(),now,now+INTERVAL])?;
+        tx.execute("UPDATE vm_maintenance SET phase='starting',job_id=?,previous_attempt=attempted,attempted=?,next_check=?,error='',detail='Updating server providers…',items='',idle_since=0 WHERE id=1",params![db::id(),now,now+INTERVAL])?;
     }
     tx.commit()?;
     Ok(ready)
@@ -420,6 +474,9 @@ fn parse_guest(out: &[u8]) -> Result<Value> {
     if let Some(value) = v.get("error") {
         ensure!(value.is_string(), "Invalid maintenance error");
     }
+    if let Some(items) = v.get("items") {
+        valid_items(items)?;
+    }
     if !matches!(v["phase"].as_str(), Some("idle" | "deferred")) {
         uuid::Uuid::parse_str(v["job_id"].as_str().unwrap_or(""))?;
         ensure!(
@@ -453,6 +510,10 @@ fn reconcile(db: &Db, value: &Value, now: i64) -> Result<bool> {
         );
     }
     tx.execute("UPDATE vm_maintenance SET detail=? WHERE id=1", [value["detail"].as_str().unwrap_or("")])?;
+    if let Some(items) = value.get("items").filter(|items| items.is_array()) {
+        let saved: String = tx.query_row("SELECT items FROM vm_maintenance WHERE id=1", [], |r| r.get(0))?;
+        tx.execute("UPDATE vm_maintenance SET items=? WHERE id=1", [serde_json::to_string(&merged_items(&saved, items))?])?;
+    }
     // Preserve the server attempt clock, including uncertain dispatches and guest deferrals.
     let attempted: i64 =
         tx.query_row("SELECT attempted FROM vm_maintenance WHERE id=1", [], |r| {
@@ -482,6 +543,12 @@ fn reconcile(db: &Db, value: &Value, now: i64) -> Result<bool> {
     tx.execute("UPDATE vm_maintenance SET requested=0,phase=?,job_id=CASE WHEN ?='' THEN job_id ELSE ? END,finished=?,last_success=CASE WHEN ?='completed' THEN ? ELSE last_success END,next_check=?,reboot_recommended=COALESCE(?,reboot_recommended),error=?,idle_since=0 WHERE id=1",params![phase,value["job_id"].as_str().unwrap_or(""),value["job_id"].as_str().unwrap_or(""),value["finished"].as_i64().unwrap_or(0),phase,value["finished"].as_i64().unwrap_or(now),next,value["reboot_recommended"].as_bool(),value["error"].as_str().unwrap_or("")])?;
     tx.commit()?;
     Ok(active)
+}
+fn pi_version(root: &std::path::Path) -> String {
+    std::fs::read_to_string(root.join("node_modules/@earendil-works/pi-coding-agent/package.json")).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value["version"].as_str().filter(|v| v.len() <= 40 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')).map(str::to_owned))
+        .unwrap_or_default()
 }
 pub async fn worker(app: Shared) {
     let mut held = app.maintenance_leases.lock().unwrap().take();
@@ -546,14 +613,22 @@ pub async fn worker(app: Shared) {
                 if !due(&app.db,db::now(),true)? {return Ok(());}
                 held=Some(acquired);
                 let id=state(&app.db)?.job_id;
-                let mut command=tokio::process::Command::new("python3");
-                let pi_root=std::path::Path::new(&app.config.pi.worker_script).parent().ok_or_else(||anyhow::anyhow!("Pi worker has no installation directory"))?;
-                command.args(["-", "pi"]).arg(pi_root);
-                if let Err(error)=vm::capture(command,Some(include_bytes!("../deploy/update-harnesses.py").to_vec()),1200,16384).await {
-                    eprintln!("Pi harness update: {error}");
-                    reconcile(&app.db,&serde_json::json!({"phase":"failed","job_id":id,"error":"The server's Pi harness could not be updated. Previous runtime retained; check server logs."}),db::now())?;
-                    held=None;
-                    return Ok(());
+                // Pi is one provider among several: its failure keeps the previous
+                // release and is reported beside the others, never blocking them.
+                let pi_root=std::path::Path::new(&app.config.pi.worker_script).parent().ok_or_else(||anyhow::anyhow!("Pi worker has no installation directory"))?.to_path_buf();
+                if pi_root.exists() {
+                    let before=pi_version(&pi_root);
+                    let mut command=tokio::process::Command::new("python3");
+                    command.args(["-", "pi"]).arg(&pi_root);
+                    let result=vm::capture(command,Some(include_bytes!("../deploy/update-harnesses.py").to_vec()),1200,16384).await;
+                    let after=pi_version(&pi_root);
+                    let mut item=serde_json::json!({"id":"pi","status":if result.is_err() {"failed"} else if !after.is_empty() && after!=before {"updated"} else {"current"}});
+                    if !after.is_empty() {item["version"]=after.into();}
+                    if let Err(error)=result {
+                        eprintln!("Pi harness update: {error}");
+                        item["error"]="Pi could not be updated. The previous release is still in use; check server logs.".into();
+                    }
+                    app.db.0.lock().unwrap().execute("UPDATE vm_maintenance SET items=? WHERE id=1",[serde_json::to_string(&serde_json::json!([item]))?])?;
                 }
                 // Only after idle reservation and screen leases: never replace a
                 // guest executable underneath an active managed command.
@@ -771,6 +846,54 @@ mod tests {
         apply(&db, &serde_json::json!({"phase":"completed"}), db::now()).unwrap();
         assert!(available(&db).is_ok());
         assert!(!state(&db).unwrap().enabled);
+    }
+    #[test]
+    fn a_queued_manual_update_says_what_it_is_waiting_for() {
+        let db = Db::open(":memory:").unwrap();
+        let bot = crate::tests::bot(&db, "codex");
+        let run = db.queue(&bot.id, "needs an answer", 0).unwrap();
+        request(&db).unwrap();
+        assert_eq!(state(&db).unwrap().waiting, "Waiting for running tasks to finish.");
+        db.0.lock().unwrap().execute("UPDATE runs SET status='awaiting_user' WHERE id=?", [&run]).unwrap();
+        assert!(state(&db).unwrap().waiting.starts_with("Waiting for a task that needs your answer"));
+        db.finish(&run, "completed", "done", "").unwrap();
+        assert_eq!(state(&db).unwrap().waiting, "");
+        assert!(due(&db, db::now(), true).unwrap());
+        assert_eq!(state(&db).unwrap().waiting, "", "an active update is not waiting");
+    }
+    #[test]
+    fn provider_results_are_kept_per_provider_and_validated() {
+        let db = Db::open(":memory:").unwrap();
+        aged(&db, db::now());
+        assert!(due(&db, db::now(), true).unwrap());
+        db.0.lock().unwrap().execute("UPDATE vm_maintenance SET items=? WHERE id=1", [r#"[{"id":"pi","status":"updated","version":"0.90.1"}]"#]).unwrap();
+        let id = state(&db).unwrap().job_id;
+        let response = serde_json::json!({"phase":"completed","job_id":id,"attempted":100,"finished":123,"error":"","items":[
+            {"id":"codex","status":"failed","version":"0.171.0","error":"ValueError: Official Codex asset digest did not match"},
+            {"id":"claude","status":"updated","version":"2.1.301"},{"id":"linux","status":"current"}]});
+        let parsed = parse_guest(&serde_json::to_vec(&response).unwrap()).unwrap();
+        reconcile(&db, &parsed, db::now()).unwrap();
+        let saved = state(&db).unwrap();
+        assert_eq!(saved.phase, "completed", "one provider failure does not fail the update");
+        let ids: Vec<&str> = saved.items.as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["pi", "codex", "claude", "linux"]);
+        assert_eq!(saved.items[1]["error"], "ValueError: Official Codex asset digest did not match");
+        for items in [
+            serde_json::json!([{"id":"rootkit","status":"updated"}]),
+            serde_json::json!([{"id":"codex","status":"exploded"}]),
+            serde_json::json!([{"id":"codex","status":"failed","html":"<b>"}]),
+            serde_json::json!([{"id":"codex","status":"failed","error":"line\nbreak"}]),
+            serde_json::json!([{"id":"codex","status":"failed","error":"x".repeat(321)}]),
+            serde_json::json!({"id":"codex"}),
+        ] {
+            let mut value = response.clone();
+            value["items"] = items;
+            assert!(parse_guest(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
+        // A new reservation starts with no stale results.
+        aged(&db, db::now() + INTERVAL);
+        assert!(due(&db, db::now() + INTERVAL + IDLE, true).unwrap());
+        assert!(state(&db).unwrap().items.is_null());
     }
     #[test]
     fn only_idle_workspaces_reserve_and_every_attempt_waits_three_days() {

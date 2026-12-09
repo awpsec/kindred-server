@@ -76,3 +76,39 @@ maintenance must preserve both the service UID/groups and its cgroup. VM manager
 source now reports permission errors explicitly instead of treating inaccessible
 control sockets as stopped computers; settings show control failures inline and
 block overlapping actions. These UI/manager changes remain unreleased.
+
+## Independent provider updates (2026-12-09)
+
+Codex 0.172 moved its private code-mode helper from length-prefixed JSON to
+gRPC. Kindred's package check spoke the old private protocol, so it rejected
+every Codex release from 2026-11-24 onward. Codex was the first step of an
+all-or-nothing chain: both owner computers then failed every scheduled and
+manual update, and Claude, Kimi and Linux packages were never reached. The
+same pattern had occurred on 2026-11-18, when a new file in the official Codex
+package failed the extraction allowlist until a Kindred release shipped.
+
+The updater now follows the provider-update shape used by T3 Code:
+
+- **Each provider updates on its own.** Codex, Claude Code, Kimi, the server's
+  Pi harness and Linux packages run as separate steps. A failed step keeps only
+  that provider's previous verified release; the others still update. Linux
+  package failures still fail the attempt (and a manual update does not reboot).
+- **Checks test what Kindred uses, not provider internals.** The Codex check
+  validates the official package (release digest, manifest, layout, x86_64
+  executables), confirms each helper starts on the guest filesystem, and,
+  before switching to a new release, completes the app-server `initialize`
+  handshake in a throwaway home. Codex's private helper protocol is not probed.
+  New regular files in the digest-verified package are accepted; links,
+  special files and unsafe paths are still rejected.
+- **Current providers are not downloaded again.** Codex and Claude Code skip the
+  download when the installed release is already the latest and healthy.
+- **Results are visible.** Settings shows each provider's version and whether it
+  updated, was already current or kept its previous version, with the last error
+  line from its installer (URL credentials and control characters removed, at
+  most 240 characters). A queued **Update now** says what it is waiting for,
+  such as a task that needs an answer or manual screen control.
+
+Validation: offline checker, downloader, harness and guest-worker tests; the
+actual Codex 0.175.0 package installed into a scratch prefix and passed the new
+check including the app-server handshake (the previous check rejected it with
+exit 78); maintenance state and API tests; WebKit settings test.

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Offline Codex package/tool transport check. No account, model or bot data.
+"""Offline Codex package check. No account, model or bot data.
 
-Protocol V1 from openai/codex rust-v0.153.4 code-mode-protocol/src/host.
-Keep this probe in step with the pinned package when upgrading Codex.
+Checks only what Codex publishes as stable: the package manifest and layout,
+that each executable starts on this filesystem, and (before a new runtime is
+switched in) the app-server initialize handshake Kindred itself speaks.
+Codex's private helper wire protocol is deliberately not probed: it changes
+between releases (gRPC since 0.172) and is internal to one verified package.
 """
 import json
 import os
@@ -10,10 +13,10 @@ import re
 from pathlib import Path
 import select
 import shutil
-import struct
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 FILES = ('bin/codex', 'bin/codex-code-mode-host', 'codex-package.json',
@@ -68,83 +71,63 @@ def validate(root):
     return metadata
 
 
-def probe(host, timeout=4):
-    """Execute JS -> fixture callback -> JS result, bounded in time and bytes."""
+def starts(path, timeout=5):
+    """The executable loads and exits cleanly here: catches noexec mounts,
+    damaged binaries and missing loaders without speaking any private protocol."""
+    try:
+        result = subprocess.run([str(path), '--help'], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env={'PATH': '/usr/bin:/bin', 'NO_COLOR': '1'}, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ValueError('Codex helper did not start in time: ' + path.name) from None
+    except OSError:
+        raise ValueError('Codex helper cannot run on this computer: ' + path.name) from None
+    if result.returncode:
+        raise ValueError('Codex helper failed to start: ' + path.name)
+
+
+def initialize_app_server(entry, timeout=15):
+    """Complete app-server initialize in a throwaway home: the interface Kindred uses."""
     deadline = time.monotonic() + timeout
-    with subprocess.Popen([str(host), '--listen', 'stdio'], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0) as child:
-        def send(value):
-            body = json.dumps(value).encode()
-            child.stdin.write(struct.pack('<I', len(body)) + body)
-
-        def read(size):
-            data = bytearray()
-            while len(data) < size:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
-                    raise ValueError('Codex tool helper check timed out')
-                block = os.read(child.stdout.fileno(), size - len(data))
-                if not block:
-                    raise ValueError('Codex tool helper stopped before completing its check')
-                data.extend(block)
-            return data
-
-        def receive():
-            size, = struct.unpack('<I', read(4))
-            if not 0 < size <= 65536:
-                raise ValueError('Invalid Codex tool helper response size')
-            return json.loads(read(size))
-
-        def require(condition):
-            if not condition:
-                raise ValueError('Codex tool helper failed its offline tool round trip')
-
-        try:
-            send({'type': 'connection/hello', 'supportedVersions': [1],
-                  'requiredCapabilities': [], 'optionalCapabilities': []})
-            hello = receive()
-            require(hello.get('type') == 'connection/ready' and hello.get('selectedVersion') == 1)
-            send({'type': 'operation/request', 'id': 1,
-                  'request': {'method': 'session/open', 'sessionId': 'kindred-check'}})
-            opened = receive()
-            require(opened.get('id') == 1 and opened.get('result', {}).get('value', {}).get('type') == 'session/ready')
-            send({'type': 'operation/request', 'id': 2, 'request': {
-                'method': 'session/execute', 'sessionId': 'kindred-check', 'request': {
-                    'tool_call_id': 'kindred-check', 'enabled_tools': [{
-                        'name': 'kindred_check', 'tool_name': {'name': 'kindred_check', 'namespace': None},
-                        'description': 'Isolated health check', 'kind': 'function',
-                        'input_schema': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
-                        'output_schema': None}],
-                    'source': 'const r = await tools.kindred_check({value: 41}); text(r.value + 1);',
-                    'yield_time_ms': 1000, 'max_output_tokens': 100}}})
-            called = 0
-            # No model can choose these calls. Accept only this fixed fixture.
-            for _ in range(12):
-                frame = receive()
-                if frame.get('type') == 'delegate/request':
-                    request = frame['request']
-                    invocation = request.get('invocation', {})
-                    require(request.get('type') == 'tool/invoke' and called == 0
-                            and invocation.get('tool_name') == {'name': 'kindred_check', 'namespace': None}
-                            and invocation.get('input') == {'value': 41})
-                    called += 1
-                    send({'type': 'delegate/response', 'id': frame['id'], 'result': {
-                        'status': 'ok', 'value': {'type': 'tool/result', 'result': {'value': 41}}}})
-                elif frame.get('type') == 'execute/initialResponse':
-                    result = frame.get('result', {}).get('value', {}).get('Result', {})
-                    require(called == 1 and result.get('error_text') is None
-                            and result.get('content_items') == [{'type': 'input_text', 'text': '42'}])
+    with tempfile.TemporaryDirectory(prefix='kindred-codex-check-') as home:
+        environment = {'PATH': '/usr/bin:/bin', 'HOME': home, 'CODEX_HOME': home, 'NO_COLOR': '1'}
+        with subprocess.Popen([str(entry), 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=environment, cwd=home, bufsize=0) as child:
+            try:
+                request = {'id': 1, 'method': 'initialize', 'params': {
+                    'clientInfo': {'name': 'kindred-check', 'title': 'Kindred', 'version': '0'},
+                    'capabilities': {'experimentalApi': True}}}
+                child.stdin.write(json.dumps(request).encode() + b'\n')
+                child.stdin.flush()
+                buffer = bytearray()
+                while True:
+                    while b'\n' not in buffer:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
+                            raise ValueError('Codex app-server did not answer initialize')
+                        block = os.read(child.stdout.fileno(), 65536)
+                        if not block:
+                            raise ValueError('Codex app-server stopped before initialize completed')
+                        buffer.extend(block)
+                        if len(buffer) > 1024 * 1024:
+                            raise ValueError('Codex app-server sent an oversized frame')
+                    line, _, rest = bytes(buffer).partition(b'\n')
+                    buffer = bytearray(rest)
+                    try:
+                        frame = json.loads(line)
+                    except ValueError:
+                        raise ValueError('Codex app-server sent an invalid frame') from None
+                    if frame.get('id') != 1:
+                        continue  # Notifications may precede the response.
+                    if not isinstance(frame.get('result', {}).get('userAgent'), str):
+                        raise ValueError('Codex app-server rejected initialize')
                     return
-                else:
-                    require(frame.get('type') in ('operation/response', 'cell/closed'))
-            raise ValueError('Codex tool helper did not complete its check')
-        finally:
-            # Also reap hung/crashed helpers; never leave health-check workers.
-            child.kill()
-            child.wait()
+            finally:
+                child.kill()
+                child.wait()
 
 
-def check(entry, execute=True):
+def check(entry, execute=True, handshake=False):
     entry = Path(shutil.which(str(entry)) or entry).resolve(strict=True)
     root = entry.parent.parent
     metadata = validate(root)
@@ -155,7 +138,11 @@ def check(entry, execute=True):
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3, check=True)
         if result.stdout.decode().strip() != 'codex-cli ' + metadata.get('version', ''):
             raise ValueError('Codex executable and package versions differ')
-        probe(root / 'bin/codex-code-mode-host')
+        starts(root / 'bin/codex-code-mode-host')
+        if metadata.get('execServer'):
+            starts(root / metadata['execServer'])
+        if handshake:
+            initialize_app_server(entry)
 
 
 if __name__ == '__main__':

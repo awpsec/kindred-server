@@ -1,4 +1,4 @@
-"""Readiness must reject damaged packages, broken IPC and incomplete callbacks."""
+"""Readiness must reject damaged packages and helpers that cannot start."""
 from pathlib import Path
 import runpy
 import tempfile
@@ -28,37 +28,44 @@ class RuntimeCheck(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'x86_64'): checker['validate'](root / 'runtime')
                     path.write_bytes(saved)
 
-    def test_round_trip_rejects_missing_callback_failed_result_and_bad_frames(self):
-        # A protocol peer, not a fake model. The official binary is separately
-        # exercised by download/install on every package build.
+    def test_helpers_must_start_but_their_private_protocol_is_not_probed(self):
+        # Codex 0.172 moved its code-mode helper to gRPC; Kindred must not pin it.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name, body in (('ok', 'exit 0'), ('fails', 'exit 3'), ('hangs', 'sleep 10')):
+                path = root / name; path.write_text('#!/bin/sh\n' + body + '\n'); path.chmod(0o755)
+            checker['starts'](root / 'ok')
+            with self.assertRaisesRegex(ValueError, 'failed to start'): checker['starts'](root / 'fails')
+            start = time.monotonic()
+            with self.assertRaisesRegex(ValueError, 'in time'): checker['starts'](root / 'hangs', timeout=.3)
+            self.assertLess(time.monotonic() - start, 3)
+            (root / 'noexec').write_text('#!/bin/sh\nexit 0\n')
+            with self.assertRaisesRegex(ValueError, 'cannot run'): checker['starts'](root / 'noexec')
+
+    def test_app_server_initialize_is_the_install_time_compatibility_check(self):
         script = r'''#!/usr/bin/env python3
-import json,os,struct,sys,time
-mode = os.path.basename(sys.argv[0])
-def send(v):
-    data=json.dumps(v).encode();sys.stdout.buffer.write(struct.pack('<I',len(data))+data);sys.stdout.buffer.flush()
-def read():
-    size,=struct.unpack('<I',sys.stdin.buffer.read(4));return json.loads(sys.stdin.buffer.read(size))
-read()
-if mode=='hang': time.sleep(10)
-if mode=='oversized': sys.stdout.buffer.write(struct.pack('<I',65537));sys.stdout.buffer.flush();time.sleep(10)
-if mode=='eof': sys.exit(0)
-send({'type':'connection/ready','selectedVersion':1});read()
-send({'type':'operation/response','id':1,'result':{'status':'ok','value':{'type':'session/ready'}}});read()
-if mode!='no-callback':
-    send({'type':'delegate/request','id':1,'request':{'type':'tool/invoke','invocation':{'tool_name':{'name':'kindred_check','namespace':None},'input':{'value':41 if mode!='wrong-call' else 99}}}})
-    read()
-send({'type':'execute/initialResponse','result':{'status':'ok','value':{'Result':{'error_text':'failed' if mode=='failed' else None,'content_items':[{'type':'input_text','text':'42'}]}}}})
+import json,os,sys,time
+mode=os.path.basename(sys.argv[0])
+assert sys.argv[1:]==['app-server'] and os.environ['CODEX_HOME']==os.getcwd()
+request=json.loads(sys.stdin.readline())
+assert request['method']=='initialize' and request['params']['capabilities']=={'experimentalApi':True}
+if mode=='hang':time.sleep(10)
+if mode=='eof':sys.exit(0)
+if mode=='garbage':print('not json',flush=True);time.sleep(10)
+print(json.dumps({'method':'remoteControl/status/changed','params':{}}),flush=True)
+if mode=='error':print(json.dumps({'id':1,'error':{'code':-32600,'message':'unsupported'}}),flush=True)
+else:print(json.dumps({'id':1,'result':{'userAgent':'kindred-check/9.9.9'}}),flush=True)
 time.sleep(10)
 '''
         with tempfile.TemporaryDirectory() as temporary:
-            for mode in ('success', 'no-callback', 'failed', 'wrong-call', 'oversized', 'eof', 'hang'):
-                host = Path(temporary) / mode; host.write_text(script); host.chmod(0o755)
+            for mode in ('success', 'error', 'garbage', 'eof', 'hang'):
+                entry = Path(temporary) / mode; entry.write_text(script); entry.chmod(0o755)
+                start = time.monotonic()
                 if mode == 'success':
-                    checker['probe'](host, timeout=1)
+                    checker['initialize_app_server'](entry, timeout=5)
                 else:
-                    start = time.monotonic()
-                    with self.assertRaises(ValueError): checker['probe'](host, timeout=.2)
-                    self.assertLess(time.monotonic() - start, 2)
+                    with self.assertRaises(ValueError): checker['initialize_app_server'](entry, timeout=.5)
+                self.assertLess(time.monotonic() - start, 3)
 
 
 if __name__ == '__main__': unittest.main()

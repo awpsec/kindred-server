@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,12 @@ UNIT = 'kindred-maintenance.service'
 INTERVAL = 3 * 86400
 IDLE = 900
 ACTIVE = ('starting', 'updating', 'rebooting')
+# Each provider updates on its own: one upstream failure keeps only that
+# provider's previous verified release and never blocks the others or Linux.
+ITEMS = {'codex': 'Codex', 'claude': 'Claude Code', 'kimi': 'Kimi', 'network': 'Network rules', 'linux': 'Linux packages'}
+CODEX = Path('/usr/local/bin/codex')
+PROVIDERS = Path('/opt/kindred/providers')
+BRIDGE = Path('/usr/local/lib/kindred/provider-cli.py')
 
 
 def atomic(path, value):
@@ -210,7 +217,7 @@ def apt(arguments, log):
     environment = dict(os.environ, DEBIAN_FRONTEND='noninteractive', NEEDRESTART_MODE='l')
     # Keep existing configuration; install new dependencies without removals or
     # a distribution release change. Bound network waits, not package installs.
-    options = ['-o', 'DPkg::Lock::Timeout=60', '-o', 'Acquire::Retries=0',
+    options = ['-o', 'DPkg::Lock::Timeout=60', '-o', 'Acquire::Retries=2',
                '-o', 'Acquire::http::Timeout=30', '-o', 'Acquire::https::Timeout=30',
                '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold']
     command = ['/usr/bin/apt-get', *options, *arguments]
@@ -225,30 +232,108 @@ def apt(arguments, log):
         return process.wait()
 
 
-def update_harnesses(log, report=lambda detail: None):
-    # Use the complete verified runtime installer, preserving account/profile data.
-    with tempfile.TemporaryDirectory(prefix='kindred-codex-') as directory:
+def reported_version(command):
+    try:
+        output = subprocess.run([str(part) for part in command], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return ''
+    found = re.search(r'[0-9]+(?:\.[0-9]+)+', output)
+    return found.group(0)[:40] if found else ''
+
+
+def failure_reason(log, start):
+    """The last log line naming an error: no credentials, controls or full output."""
+    log.flush()
+    try:
+        with (ROOT / 'packages.log').open('rb') as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(start if start <= size else 0, size - 256 * 1024))
+            text = stream.read().decode('utf-8', 'replace')
+    except OSError:
+        return ''
+    lines = []
+    for line in text.splitlines():
+        line = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', ' ', line)
+        line = re.sub(r'\s+', ' ', re.sub(r'[\x00-\x1f\x7f]', ' ', line)).strip()
+        if line:
+            lines.append(line)
+    pattern = re.compile(r'error|fail|denied|unable|could not|cannot|^E:', re.I)
+    reason = next((line for line in reversed(lines) if pattern.search(line)), lines[-1] if lines else '')
+    reason = re.sub(r'([a-z][a-z0-9+.-]*://)[^/@\s]+@', r'\1', reason, flags=re.I)
+    return reason[:240]
+
+
+def step(items, name, log, report, command, timeout, version=lambda: ''):
+    report('Updating ' + ITEMS[name] + '…')
+    before = version()
+    log.flush()
+    start = log.tell()
+    try:
+        failed = subprocess.run([str(part) for part in command], stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log, timeout=timeout).returncode != 0
+        reason = failure_reason(log, start) if failed else ''
+    except subprocess.TimeoutExpired:
+        failed, reason = True, ITEMS[name] + ' did not finish updating in time.'
+    after = version()
+    item = {'id': name, 'status': 'failed' if failed else 'updated' if after and after != before else 'current'}
+    if after:
+        item['version'] = after
+    if failed:
+        item['error'] = reason or ITEMS[name] + ' could not be updated.'
+    items.append(item)
+    report('')
+    return not failed
+
+
+def update_providers(items, log, report):
+    # Kindred's own bridge ships with this job; it is local and must succeed.
+    temporary = BRIDGE.with_suffix('.update')
+    temporary.write_text(PROVIDER_BRIDGE)
+    temporary.chmod(0o755)
+    os.replace(temporary, BRIDGE)
+    with tempfile.TemporaryDirectory(prefix='kindred-providers-') as directory:
         root = Path(directory)
         (root / 'download-codex.py').write_text(CODEX_DOWNLOADER)
         (root / 'check-codex.py').write_text(CODEX_CHECKER)
         (root / 'update-harnesses.py').write_text(HARNESS_UPDATER)
-        report('Updating Codex…')
-        result = subprocess.run(['/usr/bin/python3', str(root / 'download-codex.py'),
-                                 '--update', '/usr/local/bin/codex'],
-                                stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=600)
-        if result.returncode:
-            raise RuntimeError('Codex update failed. The previous verified runtime is retained; inspect the computer update log.')
+        python = '/usr/bin/python3'
+        step(items, 'codex', log, report, [python, root / 'download-codex.py', '--update', CODEX], 900,
+             lambda: reported_version([CODEX, '--version']))
+        step(items, 'claude', log, report, [python, root / 'update-harnesses.py', 'claude'], 900,
+             lambda: reported_version([PROVIDERS / 'claude-current', '--version']))
+        step(items, 'kimi', log, report, [python, root / 'update-harnesses.py', 'kimi'], 1200,
+             lambda: reported_version([PROVIDERS / 'kimi-current/bin/kimi', '--version']))
+        network = []
+        if not step(network, 'network', log, report, [python, root / 'update-harnesses.py', 'firewall'], 120):
+            items.extend(network)  # Only a failure is worth showing.
 
-        report('Updating Claude and Kimi…')
-        result = subprocess.run(['/usr/bin/python3', str(root / 'update-harnesses.py'), 'guest'],
-                                stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=1200)
-        if result.returncode:
-            raise RuntimeError('Provider harness update failed. Inspect the computer update log.')
-        bridge = Path('/usr/local/lib/kindred/provider-cli.py')
-        temporary = bridge.with_suffix('.update')
-        temporary.write_text(PROVIDER_BRIDGE)
-        temporary.chmod(0o755)
-        os.replace(temporary, bridge)
+
+def update_linux(items, log, report):
+    report('Checking Linux package updates…')
+    start = log.tell()
+    code = apt(['-o', 'APT::Update::Error-Mode=any', 'update'], log)
+    if code:
+        reason = failure_reason(log, start)
+        items.append({'id': 'linux', 'status': 'failed', 'error': reason or f'Package index update failed (exit {code}).'})
+        raise RuntimeError('Linux package index update failed' + (': ' + reason if reason else '.'))
+    report('Installing Linux package updates…')
+    log.flush()
+    start = log.tell()
+    code = apt(['--yes', '--with-new-pkgs', 'upgrade'], log)
+    if code:
+        reason = failure_reason(log, start)
+        items.append({'id': 'linux', 'status': 'failed', 'error': reason or f'Package installation failed (exit {code}).'})
+        raise RuntimeError('Linux package installation failed' + (': ' + reason if reason else '.'))
+    log.flush()
+    with (ROOT / 'packages.log').open('rb') as stream:
+        stream.seek(min(start, stream.seek(0, os.SEEK_END)))
+        counts = re.findall(rb'([0-9]+) upgraded, ([0-9]+) newly installed', stream.read())
+    changed = sum(int(a) + int(b) for a, b in counts[-1:])
+    item = {'id': 'linux', 'status': 'updated' if changed else 'current'}
+    if changed:
+        item['version'] = f'{changed} package' + ('s' if changed != 1 else '')
+    items.append(item)
 
 
 def worker(job_id):
@@ -261,29 +346,23 @@ def worker(job_id):
             value = read_state()
             if value.get('job_id') != job_id or value['phase'] != 'starting' or saved_result(job_id) is not None:
                 raise RuntimeError('This update job is no longer current.')
-            value.update(phase='updating')
+            value.update(phase='updating', items=[])
             atomic(ROOT / 'state.json', value)
         before = None
+        items = value['items']
         try:
             before = package_digest()
             with (ROOT / 'packages.log').open('wb') as log:
                 def report(detail):
                     value['detail'] = detail
                     atomic(ROOT / 'state.json', value)
-                update_harnesses(log, report)
-                report('Checking Linux package updates…')
-                code = apt(['-o', 'APT::Update::Error-Mode=any', 'update'], log)
-                if code:
-                    raise RuntimeError(f'Package index update failed (exit {code}).')
-                report('Installing Linux package updates…')
-                code = apt(['--yes', '--with-new-pkgs', 'upgrade'], log)
-                if code:
-                    raise RuntimeError(f'Package installation failed (exit {code}).')
-            value.update(phase='completed', changed=before != package_digest(), error='')
+                update_providers(items, log, report)
+                update_linux(items, log, report)
+            value.update(phase='completed', changed=before != package_digest(), error='', detail='')
             value['reboot_recommended'] = value.get('reboot_recommended', False) or value['changed'] or Path('/run/reboot-required').exists()
         except Exception as error:
-            # No subprocess details or repository credentials leave the guest.
-            safe = str(error) if isinstance(error, RuntimeError) else 'The package update did not complete. Inspect the update log on the bot computer.'
+            # Only bounded, credential-stripped reasons leave the guest.
+            safe = str(error)[:300] if isinstance(error, RuntimeError) else 'The update did not complete. Inspect the update log on the bot computer.'
             value.update(phase='failed', error=safe)
         if before is not None:
             try:
