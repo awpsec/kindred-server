@@ -42,6 +42,67 @@ class SubscriptionAccountIsolation(unittest.TestCase):
                 self.assertEqual(bridge.account('claude-code','usage',{})['email'],'personal@example.test')
                 self.assertEqual(bridge.claude_quota(legacy,identity),[])
 
+USAGE_REPLY={'subscription_type':'max','rate_limits_available':True,'rate_limits':{
+    'five_hour':{'utilization':27,'resets_at':'2026-12-09T06:40:00.534347+00:00'},
+    'seven_day':{'utilization':63.5,'resets_at':'2026-12-09T07:00:00Z'},
+    'seven_day_opus':None,'limits':[{'display_name':None,'utilization':None}],
+    'model_scoped':[{'display_name':'Fable','utilization':12,'resets_at':'2026-12-10T07:00:00+00:00'},{'display_name':'','utilization':5},{'display_name':'Bad','utilization':float('nan')}],
+    'spend':{'enabled':True,'used':{'amount_minor':1250,'currency':'USD','exponent':2},'limit':{'amount_minor':5000,'currency':'USD','exponent':2}},
+    'extra_usage':None}}
+USAGE_FIXTURE = r'''#!/usr/bin/python3
+import json,os,sys
+from pathlib import Path
+reply=json.loads(os.environ['USAGE_REPLY'])
+seen=[]
+for name in ('initialize','get_usage'):
+    packet=json.loads(sys.stdin.readline());assert packet['type']=='control_request' and packet['request']['subtype']==name,packet
+    if name=='get_usage': assert packet['request']['skip_behaviors'] is True
+    seen.append(name)
+    print(json.dumps({'type':'system','subtype':'status'}),flush=True)
+    print(json.dumps({'type':'control_response','response':{'request_id':packet['request_id'],'subtype':'success','response':reply if name=='get_usage' else {'models':[]}}}),flush=True)
+assert sys.stdin.read()=='', 'No paid user turn may be sent'
+calls=Path(os.environ['HOME'])/'calls';calls.write_text(str(int(calls.read_text())+1 if calls.exists() else 1))
+'''
+class ClaudePlanUsage(unittest.TestCase):
+    def test_reply_maps_plan_model_and_spend_windows(self):
+        windows=bridge.claude_usage_windows(json.loads(json.dumps(USAGE_REPLY).replace('NaN','1e309')))
+        self.assertEqual([(w['label'],w['minutes'],round(w['used'],3)) for w in windows],
+            [('5 hours',300,.27),('Weekly',10080,.635),('Weekly · Fable',10080,.12),('Extra usage',None,.25)])
+        self.assertEqual(windows[0]['resets_at'],1796798400)
+        self.assertEqual(windows[1]['resets_at'],1796799600)
+        self.assertNotIn('resets_at',windows[3])
+        self.assertIsNone(bridge.claude_usage_windows({'rate_limits_available':False,'rate_limits':None}))
+        self.assertIsNone(bridge.claude_usage_windows({'rate_limits_available':True,'rate_limits':None}))
+        self.assertEqual(bridge.claude_usage_windows({'rate_limits_available':True,'rate_limits':{'five_hour':{'utilization':None,'resets_at':None}}}),[])
+        capped=bridge.claude_usage_windows({'rate_limits_available':True,'rate_limits':{'five_hour':{'utilization':140,'resets_at':'soon'}}})
+        self.assertEqual(capped,[{'label':'5 hours','minutes':300,'used':1,'limit':1}])
+        mixed={'enabled':True,'used':{'amount_minor':1,'currency':'EUR','exponent':2},'limit':{'amount_minor':5,'currency':'USD','exponent':2}}
+        self.assertEqual(bridge.claude_usage_windows({'rate_limits_available':True,'rate_limits':{'spend':mixed}}),[])
+        extra={'is_enabled':True,'used_credits':30,'monthly_limit':120,'utilization':None}
+        self.assertEqual(bridge.claude_usage_windows({'rate_limits_available':True,'rate_limits':{'extra_usage':extra}})[0]['used'],.25)
+
+    def test_cli_answers_once_per_minute_without_a_user_turn_then_falls_back(self):
+        identity='a'*64
+        with tempfile.TemporaryDirectory() as d:
+            binary=Path(d)/'fixture';binary.write_text(USAGE_FIXTURE);binary.chmod(0o755)
+            env={'HOME':d,'PATH':'/usr/bin:/bin','USAGE_REPLY':json.dumps(USAGE_REPLY)}
+            with patch.dict(bridge.BIN,{'claude-code':str(binary)}):
+                first=bridge.claude_live_quota(env,identity)
+                self.assertEqual(first[0]['label'],'5 hours')
+                self.assertEqual(bridge.claude_live_quota(env,identity),first)
+                self.assertEqual((Path(d)/'calls').read_text(),'1')
+                self.assertIsNone(bridge.claude_live_quota(env,'not-an-identity'))
+                with patch.object(bridge.time,'time',return_value=bridge.time.time()+61):
+                    bridge.claude_live_quota(env,identity)
+                self.assertEqual((Path(d)/'calls').read_text(),'2')
+                (Path(d)/'quota-live.json').unlink()
+                env['USAGE_REPLY']=json.dumps({'rate_limits_available':False,'rate_limits':None})
+                self.assertIsNone(bridge.claude_live_quota(env,identity))
+                self.assertFalse((Path(d)/'quota-live.json').exists())
+            binary.write_text('#!/bin/sh\nexit 3\n')
+            with patch.dict(bridge.BIN,{'claude-code':str(binary)}):
+                self.assertIsNone(bridge.claude_live_quota(env,identity))
+
 class AttachedImages(unittest.TestCase):
     def test_claude_turn_carries_native_image_blocks(self):
         self.assertEqual(bridge.claude_content('hi', None), 'hi')

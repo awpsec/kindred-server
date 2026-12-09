@@ -5,6 +5,7 @@ Authentication stays in the unmodified CLI's dedicated home. No token import,
 alternate API, model fallback, builtin shell, or independent permission path.
 """
 import asyncio
+import datetime
 import json
 import os
 import re
@@ -251,7 +252,12 @@ async def claude_connectors(env):
 
 def claude_models(env):
     """Read the official SDK initialization catalogue without sending a user turn."""
-    with tempfile.TemporaryDirectory(prefix='kindred-models-') as directory:
+    reply = claude_control(env, [('models', {'subtype': 'initialize'})], 20, 'Claude model catalogue')
+    return normalize_claude_models(reply['models']['models'])
+
+def claude_control(env, requests, seconds, label):
+    """Send SDK control requests in order, each after the previous reply. Never a user turn."""
+    with tempfile.TemporaryDirectory(prefix='kindred-control-') as directory:
         child = subprocess.Popen([*claude_base_args(), '--input-format', 'stream-json',
                                   '--mcp-config', '{"mcpServers":{}}'],
                                  env=env, cwd=directory, stdin=subprocess.PIPE,
@@ -259,26 +265,32 @@ def claude_models(env):
         selector = selectors.DefaultSelector()
         try:
             selector.register(child.stdout, selectors.EVENT_READ)
-            child.stdin.write(b'{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}\n')
-            child.stdin.flush()
-            deadline = time.monotonic() + 20
+            pending, answers = list(requests), {}
+            def send():
+                name, request = pending[0]
+                child.stdin.write(json.dumps({'type': 'control_request', 'request_id': name, 'request': request}).encode() + b'\n')
+                child.stdin.flush()
+            send()
+            deadline = time.monotonic() + seconds
             buffer = b''
             received = 0
             while time.monotonic() < deadline:
                 for key, _ in selector.select(.2):
                     chunk = os.read(key.fd, 65536)
-                    if not chunk: raise RuntimeError('Claude model catalogue closed')
+                    if not chunk: raise RuntimeError(label + ' closed')
                     received += len(chunk)
-                    if received > LIMIT: raise RuntimeError('Claude model catalogue limit')
+                    if received > LIMIT: raise RuntimeError(label + ' limit')
                     buffer += chunk
                     while b'\n' in buffer:
                         line, buffer = buffer.split(b'\n', 1)
                         frame = json.loads(line)
                         response = frame.get('response', {})
-                        if frame.get('type') != 'control_response' or response.get('request_id') != 'models': continue
-                        if response.get('subtype') != 'success': raise RuntimeError('Claude model catalogue unavailable')
-                        return normalize_claude_models(response['response']['models'])
-            raise RuntimeError('Claude model catalogue timed out')
+                        if frame.get('type') != 'control_response' or response.get('request_id') != pending[0][0]: continue
+                        if response.get('subtype') != 'success': raise RuntimeError(label + ' unavailable')
+                        answers[pending.pop(0)[0]] = response.get('response') or {}
+                        if not pending: return answers
+                        send()
+            raise RuntimeError(label + ' timed out')
         finally:
             # Initialization can refresh subscription credentials in the background.
             # EOF lets the official CLI finish and release its own OAuth locks;
@@ -414,6 +426,66 @@ def claude_quota(env, identity, info=None):
             pass
     return windows
 
+def epoch_seconds(value):
+    if not isinstance(value, str) or len(value) > 64: return None
+    try: moment = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError: return None
+    return int(moment.timestamp()) if moment.tzinfo else None
+
+def claude_usage_windows(reply):
+    """Map the CLI's get_usage reply (percentages 0-100) to Kindred windows; None when unavailable."""
+    limits = reply.get('rate_limits') if isinstance(reply, dict) and reply.get('rate_limits_available') is True else None
+    if not isinstance(limits, dict): return None
+    windows = []
+    def add(label, minutes, percent, reset=None):
+        if type(percent) not in (int, float) or not 0 <= percent <= 1000: return
+        window = {'label': label, 'minutes': minutes, 'used': min(percent, 100) / 100, 'limit': 1}
+        if epoch_seconds(reset): window['resets_at'] = epoch_seconds(reset)
+        windows.append(window)
+    for kind, (minutes, label) in QUOTA_WINDOWS.items():
+        window = limits.get(kind)
+        if isinstance(window, dict): add(label, minutes, window.get('utilization'), window.get('resets_at'))
+    for window in limits.get('model_scoped') if isinstance(limits.get('model_scoped'), list) else []:
+        name = window.get('display_name') if isinstance(window, dict) else None
+        if isinstance(name, str) and 0 < len(name) <= 64:
+            add('Weekly · ' + name, 10080, window.get('utilization'), window.get('resets_at'))
+    # Extra usage is a monthly spend cap; compare only amounts in the same currency and scale.
+    spend, extra = limits.get('spend'), limits.get('extra_usage')
+    used, cap = (spend.get('used'), spend.get('limit')) if isinstance(spend, dict) and spend.get('enabled') is True else (None, None)
+    if isinstance(used, dict) and isinstance(cap, dict) and used.get('currency') == cap.get('currency') and used.get('exponent') == cap.get('exponent') \
+            and type(used.get('amount_minor')) is int and type(cap.get('amount_minor')) is int and cap['amount_minor'] > 0:
+        add('Extra usage', None, 100 * used['amount_minor'] / cap['amount_minor'])
+    elif isinstance(extra, dict) and extra.get('is_enabled') is True:
+        spent, monthly = extra.get('used_credits'), extra.get('monthly_limit')
+        if type(spent) in (int, float) and type(monthly) in (int, float) and monthly > 0: add('Extra usage', None, 100 * spent / monthly)
+        else: add('Extra usage', None, extra.get('utilization'))
+    return windows
+
+def claude_live_quota(env, identity):
+    """Ask the official CLI for plan limits, as Claude Agent SDK clients do. No user turn or model call.
+    One answer per minute per account keeps repeated menu opens off the usage endpoint."""
+    if not isinstance(identity, str) or not re.fullmatch(r'[0-9a-f]{64}', identity): return None
+    path = Path(env['HOME']) / 'quota-live.json'
+    try:
+        owner, checked, windows = json.loads(path.read_text())
+        if owner == identity and 0 <= time.time() - checked < 60 and isinstance(windows, list): return windows
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        reply = claude_control(env, [('init', {'subtype': 'initialize'}),
+                                     ('usage', {'subtype': 'get_usage', 'skip_behaviors': True})], 15, 'Claude usage')
+        windows = claude_usage_windows(reply['usage'])
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+        return None
+    if windows is None: return None
+    try:
+        with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False) as out:
+            json.dump([identity, time.time(), windows], out)
+        os.replace(out.name, path)
+    except OSError:
+        pass
+    return windows
+
 def claude_content(text, images):
     """User-turn content for Claude stream-json: text plus native image blocks."""
     if not images: return text
@@ -487,12 +559,12 @@ def account(provider, action, payload):
         answer = {'installed': True, 'connected': connected, 'account_key': identity, 'kind': 'subscription' if subscription else 'official-cli',
                   'message': 'Claude sign-in is saved for this profile. Tasks verify live access; reconnect if a task reports an expired session.' if connected else 'Sign in with Claude in your browser to connect this profile’s bots.',
                   'data': claude_models(env) if action == 'models' and connected else [],
-                  'usage_message': 'Claude Code does not expose an account-wide quota query here. Check your Claude usage page.',
+                  'usage_message': 'Claude did not report plan limits just now. Check your Claude usage page.',
                   'usage_url': 'https://claude.ai/settings/usage'}
         if connected and isinstance(data.get('email'), str):
             answer['email'] = data['email']
         if action == 'usage':
-            answer['windows'] = claude_quota(env, identity)
+            answer['windows'] = claude_live_quota(env, identity) or claude_quota(env, identity)
         return answer
     # Use the pinned Kimi installation to read its own public account projection.
     result = subprocess.run([str(KIMI / 'bin/python'), __file__, 'kimi-status'],
