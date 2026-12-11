@@ -154,6 +154,7 @@ pub fn router(app: Shared) -> Router {
         .route("/user-tasks", get(user_tasks))
         .route("/user-tasks/{id}/complete", post(complete_user_task))
         .route("/user-tasks/{id}/code", post(enter_user_task_code))
+        .route("/secret-requests/{id}", post(secret_request_action))
         .route("/questions",get(pending_questions))
         .route("/questions/{id}/answer", post(answer_question))
         .route("/questions/{id}/dismiss", post(dismiss_question))
@@ -1711,6 +1712,10 @@ async fn enter_user_task_code(State(app): State<Shared>, Path(id): Path<String>,
     }
     app.db.ready_user_task(&current, slot, "done")?;
     Ok(Json(json!({"ok":true,"status":"ready"})))
+}
+// Values pass straight to memory; neither errors nor responses repeat them.
+async fn secret_request_action(State(app): State<Shared>, Path(id): Path<String>, Json(v): Json<Value>) -> Result<Json<Value>> {
+    Ok(Json(crate::secret_entry::submit(&app, &id, &v)?))
 }
 async fn complete_user_task(
     State(app): State<Shared>,

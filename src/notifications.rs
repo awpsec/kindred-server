@@ -73,6 +73,7 @@ impl Db {
             "user_action" => Some("SELECT status FROM user_tasks WHERE id=?1 AND run_id=?2"),
             "approval" => Some("SELECT status FROM approvals WHERE id=?1 AND run_id=?2"),
             "question" => Some("SELECT status FROM questions WHERE id=?1 AND run_id=?2"),
+            "secret_request" => Some("SELECT status FROM secret_requests WHERE id=?1 AND run_id=?2"),
             _ => None,
         };
         let status: Option<String> = if let Some(sql)=sql { c.query_row(sql,rusqlite::params![id,run_id],|r|r.get(0)).optional()? } else {None};
@@ -99,7 +100,7 @@ impl Db {
         if frequency == "none" || after > latest {
             return Ok(json!({"cursor":latest,"items":[]}));
         }
-        let rows=c.prepare("SELECT e.seq,e.kind,e.body,r.id,r.bot_id,r.chat_id,r.status,b.name,b.profile,r.output,r.error FROM events e JOIN runs r ON r.id=e.run_id JOIN bots b ON b.id=r.bot_id WHERE e.seq>? AND e.kind IN ('run_finished','approval','user_action','question','reminder') ORDER BY e.seq LIMIT 100")?.query_map([after],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows=c.prepare("SELECT e.seq,e.kind,e.body,r.id,r.bot_id,r.chat_id,r.status,b.name,b.profile,r.output,r.error FROM events e JOIN runs r ON r.id=e.run_id JOIN bots b ON b.id=r.bot_id WHERE e.seq>? AND e.kind IN ('run_finished','approval','user_action','question','reminder','secret_request') ORDER BY e.seq LIMIT 100")?.query_map([after],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let cursor = if rows.len() == 100 {
             rows.last().unwrap().0
         } else {
@@ -169,6 +170,7 @@ impl Db {
                 let id = event["id"].as_str().unwrap_or("");
                 let sql = match kind.as_str() {
                     "question" => "SELECT question FROM questions WHERE id=? AND status='pending'",
+                    "secret_request" => "SELECT 'Secure entry: '||json_extract(body,'$.title') FROM secret_requests WHERE id=? AND status='pending'",
                     "user_action" => {
                         "SELECT title||': '||instructions FROM user_tasks WHERE id=? AND status='pending'"
                     }

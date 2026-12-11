@@ -196,7 +196,7 @@ impl Db {
             .0
             .lock()
             .unwrap()
-            .prepare(&format!("SELECT c.id,c.name,c.members,c.archived,c.pinned,(SELECT json_object('sender',m.sender,'text',CASE WHEN m.kind='connection_card' THEN 'Connect account' WHEN m.kind='workspace_artifact' THEN COALESCE((SELECT json_extract(body,'$.title') FROM workspace_artifacts WHERE id=m.body),'Shared document') WHEN m.kind='checklist' THEN COALESCE((SELECT json_extract(body,'$.title') FROM checklists WHERE id=m.body),m.body) WHEN m.kind IN ('reminder_card','reminder') THEN COALESCE((SELECT json_extract(body,'$.message') FROM reminders WHERE id=m.body),m.body) WHEN m.kind='question' THEN COALESCE((SELECT CASE WHEN q.status='answered' THEN q.question||' '||q.answer ELSE q.question END FROM questions q WHERE q.id=m.body),m.body) ELSE m.body END,'created',m.created,'kind',m.kind) FROM chat_messages m WHERE m.chat_id=c.id AND m.suppressed=0 AND trim(m.body)!='' AND m.kind NOT IN ('notice','model_change','collaboration','connector_artifact') ORDER BY m.created DESC,COALESCE(m.history_order,printf('%020d:%020d',m.seq,0)) DESC LIMIT 1),c.description,c.bot_only FROM chats c WHERE {} ORDER BY c.rowid DESC", if id.is_some() { "c.id=?1" } else { "?1 IS NULL" }))?
+            .prepare(&format!("SELECT c.id,c.name,c.members,c.archived,c.pinned,(SELECT json_object('sender',m.sender,'text',CASE WHEN m.kind='connection_card' THEN 'Connect account' WHEN m.kind='workspace_artifact' THEN COALESCE((SELECT json_extract(body,'$.title') FROM workspace_artifacts WHERE id=m.body),'Shared document') WHEN m.kind='checklist' THEN COALESCE((SELECT json_extract(body,'$.title') FROM checklists WHERE id=m.body),m.body) WHEN m.kind IN ('reminder_card','reminder') THEN COALESCE((SELECT json_extract(body,'$.message') FROM reminders WHERE id=m.body),m.body) WHEN m.kind='secret_request' THEN COALESCE((SELECT json_extract(body,'$.title') FROM secret_requests WHERE id=m.body),'Secure entry') WHEN m.kind='question' THEN COALESCE((SELECT CASE WHEN q.status='answered' THEN q.question||' '||q.answer ELSE q.question END FROM questions q WHERE q.id=m.body),m.body) ELSE m.body END,'created',m.created,'kind',m.kind) FROM chat_messages m WHERE m.chat_id=c.id AND m.suppressed=0 AND trim(m.body)!='' AND m.kind NOT IN ('notice','model_change','collaboration','connector_artifact') ORDER BY m.created DESC,COALESCE(m.history_order,printf('%020d:%020d',m.seq,0)) DESC LIMIT 1),c.description,c.bot_only FROM chats c WHERE {} ORDER BY c.rowid DESC", if id.is_some() { "c.id=?1" } else { "?1 IS NULL" }))?
             .query_map([id], |r| {
                 Ok(Chat {
                     bot_only: r.get(7)?,
@@ -424,6 +424,12 @@ impl Db {
             if row["kind"] == "approval" {
                 let approval=self.run_approvals(row["run_id"].as_str().unwrap_or(""))?.into_iter().find(|a|a["id"]==row["text"]);
                 if let Some(a)=approval {row["text"]=a["tool"].clone();row["approval"]=a;}
+            }
+            if row["kind"] == "secret_request" {
+                if let Ok(card) = crate::secret_entry::record(&self.0.lock().unwrap(), row["text"].as_str().unwrap_or("")) {
+                    row["text"] = card["title"].clone();
+                    row["secret_request"] = card;
+                }
             }
             if row["kind"] == "question" {
                 row["question"] = json!(self.question(row["text"].as_str().unwrap_or(""))?);

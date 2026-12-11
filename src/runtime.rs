@@ -104,7 +104,7 @@ fn tool_specs_scoped(app: &App, bot: &Bot, run_id: Option<&str>) -> Vec<Value> {
     if initiative {
         specs.push(json!({"type":"function","name":"initiative_checkpoint","description":"Save concise initiative follow-ups: open topics, source references, verified state, draft IDs and what was already reported. Clear completed/dismissed topics. Empty notes clears the list. Notes never grant permission or change routines. Optional next_check defers the next check to a Unix timestamp at least four hours away; daytime and daily budget still apply.","inputSchema":{"type":"object","properties":{"notes":{"type":"string","maxLength":8000},"next_check":{"type":"integer"}},"required":["notes"],"additionalProperties":false}}));
     }
-    if initiative { specs.retain(|s| !initiative_management_tool(s["name"].as_str().unwrap_or("")) && !matches!(s["name"].as_str(),Some("ask_question"|"request_user_action"))); }
+    if initiative { specs.retain(|s| !initiative_management_tool(s["name"].as_str().unwrap_or("")) && !matches!(s["name"].as_str(),Some("ask_question"|"request_user_action"|"request_secret"))); }
     if crate::browser_use::preferred(app, bot) {
         specs.push(crate::browser_use::spec());
     }
@@ -186,9 +186,15 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         (
             "request_user_action",
-            "Pause for an observed human-only blocker on an inspected page. For authorized sign-in, focus the field and try matching Bitwarden/browser masked autofill first. A locked vault needs user unlocking; after handback try autofill yourself. Never reveal/copy/export passwords or request secrets in chat. Supply authentication service/method and the observed masked destination; never invent code delivery. For sms/email/authenticator, focus the code field first: the private card types the user's code, submits with Return and resumes without takeover. Set submission=automatic if the site auto-submits, to avoid another Return. Set code_length only when observed. Never put codes in tool arguments. Push/security_key use a waiting handoff. Have the person close vault/secret views and return to the app before Done with subtask. This call waits and continues the same task. Verify a fresh screenshot after handback; Done is not proof of sign-in and Skipped is incomplete.",
-            json!({"title":{"type":"string","maxLength":120},"instructions":{"type":"string","maxLength":4000},"authentication":{"type":"object","properties":{"service":{"type":"string","maxLength":120},"method":{"type":"string","enum":["signin","sms","email","authenticator","push","security_key"]},"destination":{"type":"string","maxLength":160},"submission":{"type":"string","enum":["enter","automatic"]},"code_length":{"type":"integer","minimum":4,"maximum":16}},"required":["service","method"],"additionalProperties":false}}),
+            "Pause for an observed human-only blocker (CAPTCHA, push/key, payment, locked vault). Try masked autofill first; use request_secret for a needed password/key. Give authentication service/method and observed masked destination. For sms/email/authenticator codes, focus the code field: the private card types it, presses Return unless submission=automatic, and resumes. Set code_length only when observed; never put codes in arguments. Have the person close vault views before Done. Waits; then verify a fresh screenshot. Done is not proof; Skipped is incomplete.",
+            json!({"title":{"type":"string"},"instructions":{"type":"string"},"authentication":{"type":"object","properties":{"service":{"type":"string"},"method":{"type":"string","enum":["signin","sms","email","authenticator","push","security_key"]},"destination":{"type":"string"},"submission":{"type":"string","enum":["enter","automatic"]},"code_length":{"type":"integer","minimum":4,"maximum":16}},"required":["service","method"],"additionalProperties":false}}),
             vec!["title", "instructions"],
+        ),
+        (
+            "request_secret",
+            "Secure card: password/code/API key as secret: refs for computer_type secret_ref, guest_exec secrets {ENV:ref}. fields:[{name,label,kind}]",
+            json!({"title":{"type":"string"},"reason":{"type":"string"},"fields":{"type":"array","items":{"type":"object"}}}),
+            vec!["title", "fields"],
         ),
         (
             "react_to_message",
@@ -259,7 +265,7 @@ pub fn tool_specs() -> Vec<Value> {
         (
             "guest_exec",
             "Execute a shell command inside the shared bot VM, in /workspace. Headless by default (no DISPLAY). Set use_desktop=true only for a foreground command that deliberately interacts with your desktop; prefer computer tools. Release the desktop when finished. Foreground limit 60 seconds. For scans, builds, transfers or other slow work set background=true, then command_wait to resume automatically without AI polling. No host access.",
-            json!({"use_desktop":{"type":"boolean"},"command":{"type":"string"},"background":{"type":"boolean"},"title":{"type":"string","maxLength":120},"max_seconds":{"type":"integer","minimum":1,"maximum":604800,"description":"Background duration limit, default one day. No automatic replay."}}),
+            json!({"use_desktop":{"type":"boolean"},"command":{"type":"string"},"secrets":{"type":"object"},"background":{"type":"boolean"},"title":{"type":"string","maxLength":120},"max_seconds":{"type":"integer","minimum":1,"maximum":604800,"description":"Background duration limit, default one day. No automatic replay."}}),
             vec!["command"],
         ),
         (
@@ -300,8 +306,8 @@ pub fn tool_specs() -> Vec<Value> {
         (
             "computer_type",
             "Type into a one-use editable page target when available, or the focused VM application. Ground the field in the latest image, then inspect the returned image to verify its value. Never request credentials in chat.",
-            json!({"text":{"type":"string"},"target":{"type":"string","description":"Optional one-use editable page item from the latest screenshot; focuses this field before typing."}}),
-            vec!["text"],
+            json!({"text":{"type":"string"},"secret_ref":{"type":"string"},"target":{"type":"string","description":"Optional one-use editable page item from the latest screenshot; focuses this field before typing."}}),
+            vec![],
         ),
         (
             "computer_key",
@@ -827,7 +833,7 @@ async fn call_tool_inner(
     let initiative = crate::initiative::is_run(&app.db.0.lock().unwrap(), &run.id)?;
     ensure!(!initiative || !initiative_management_tool(name),
         "Initiative cannot change routines, inbox monitors or standing permissions, or start interactive connector setup. Leave existing automation in place and report a suggested change to the owner.");
-    ensure!(!initiative || !matches!(name, "ask_question" | "request_user_action"),
+    ensure!(!initiative || !matches!(name, "ask_question" | "request_user_action" | "request_secret"),
         "Background initiative should not hold the bot waiting for input. Report the useful draft, result or proposed next step in the owner DM; the owner's reply starts direct work.");
     crate::provider_inbox::guard_tool(&app.db, run, name, &args)?;
     if matches!(name, "computer_open_url" | "computer_click" | "computer_type" | "computer_key" | "computer_scroll" | "computer_browser_task" | "guest_exec" | "command_start") {
@@ -863,6 +869,8 @@ async fn call_tool_inner(
             "Take a fresh computer_screenshot after the person returns control before acting. A completed human step does not prove sign-in succeeded; a skipped step is still incomplete."
         );
     }
+    crate::secret_entry::check(run, name, &args)?;
+    ensure!(name != "computer_type" || args["text"].is_string() || args["secret_ref"].is_string(), "missing string text");
     ensure!(name != "guest_exec" || args["use_desktop"] != true || args["background"] != true,
         "Desktop shell actions cannot run in the background. Use a foreground desktop action or a headless background command.");
     let mut desktop = if crate::desktop_sessions::uses_desktop(name, &args) {
@@ -1073,6 +1081,7 @@ async fn call_tool_inner(
             }
             result
         }
+        "request_secret" => crate::secret_entry::request(app, run, &args).await?,
         "request_user_action" => {
             app.db.require_observed_handoff(&run.id)?;
             crate::user_tasks::request_auth(
@@ -1381,6 +1390,8 @@ async fn call_tool_inner(
             }
             let input_action = matches!(name, "computer_click" | "computer_type" | "computer_key" | "computer_scroll");
             if input_action { args["observe"] = json!(true); }
+            crate::secret_entry::apply(run, name, &mut args)?;
+            let held = crate::secret_entry::held_for(run);
             let work = async {
                 if name=="guest_exec" && args["use_desktop"]!=true {
                     vm::guest(&app.config.vm,name,args).await
@@ -1392,10 +1403,16 @@ async fn call_tool_inner(
                 // Invalidate the preceding image before dispatch. Failed capture
                 // or transport must not leave the old observation usable.
                 if input_action { session.observed(&json!({})); }
-                let result = session.rpc(work).await?;
+                let result = session.rpc(work).await;
+                let mut result = result.map_err(|e| crate::secret_entry::redact_error(e, &held))?;
+                crate::secret_entry::redact(&mut result, &held);
                 if input_action { session.observed(&result); }
                 result
-            } else { work.await? }
+            } else {
+                let mut result = work.await.map_err(|e| crate::secret_entry::redact_error(e, &held))?;
+                crate::secret_entry::redact(&mut result, &held);
+                result
+            }
         }
     };
     Ok(result)
