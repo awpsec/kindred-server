@@ -258,7 +258,11 @@ pub fn create(db: &Db, run: &Run, args: &Value) -> Result<String> {
     let progress_message_seq:i64=tx.query_row("SELECT CASE WHEN mode='summaries' AND phase='commentary' AND COALESCE(work_qualified,1)=1 THEN message_seq ELSE 0 END FROM message_progress WHERE run_id=? ORDER BY message_seq DESC LIMIT 1",[&run.id],|r|r.get(0)).optional()?.unwrap_or(0);
     tx.execute("INSERT INTO connector_artifacts(id,run_id,chat_id,bot_id,body,status,created,progress_message_seq) VALUES(?,?,?,?,?,'preparing',?,?)",params![id,run.id,run.chat_id,run.bot_id,body.to_string(),db::now(),progress_message_seq])?;
     {
-        tx.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,run_id,created,suppressed) VALUES(?,?,?,'connector_artifact',?,?,?)",params![run.chat_id,run.bot_id,id,run.id,db::now(),crate::initiative::is_run(&tx,&run.id)?])?;
+        // A send of a remote draft the bot has not read yet is bounced back to
+        // the bot by review(); keep that placeholder out of the chat so only the
+        // card for the loaded draft appears.
+        let unread=body["email_send"]==true && crate::email_draft_preview::reference(input(args)).is_some() && record(&tx,&id)?["remote_draft_preview"]!=true;
+        tx.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,run_id,created,suppressed) VALUES(?,?,?,'connector_artifact',?,?,?)",params![run.chat_id,run.bot_id,id,run.id,db::now(),unread||crate::initiative::is_run(&tx,&run.id)?])?;
     }
     tx.commit()?;
     Ok(id)
@@ -842,10 +846,20 @@ mod tests {
         let err=review(&app,&bot,&run,"claude_connector",&mut args,false).await.unwrap_err();
         assert!(err.to_string().contains("full draft-read"));assert!(app.db.approvals().unwrap().is_empty());
         assert_eq!(record(&app.db.0.lock().unwrap(),&id).unwrap()["status"],"failed");
+        let shown=|id:&str|app.db.0.lock().unwrap().query_row("SELECT suppressed=0 FROM chat_messages WHERE kind='connector_artifact' AND body=?",[id],|r|r.get::<_,bool>(0)).unwrap();
+        // The bounced placeholder never shows as an "Email preview unavailable" card.
+        assert!(!shown(&id));
         assert!(dispatch(&app.db,&run,&args).is_err());
         // A stale serialized display flag must never authorize a missing read.
         app.db.0.lock().unwrap().execute("UPDATE connector_artifacts SET body=json_set(body,'$.remote_draft_preview',json('true')) WHERE id=?",[&id]).unwrap();
         assert_ne!(record(&app.db.0.lock().unwrap(),&id).unwrap()["remote_draft_preview"],true);
+
+        // Once the draft is read, the retried send is the one card in the chat.
+        let mut read=args.clone();read["tool_name"]=json!("get_draft");
+        let read_id=create(&app.db,&run,&read).unwrap();
+        complete(&app.db,&read_id,&json!({"id":"not-read","to":["review@example.invalid"],"plaintextBody":"Loaded body"}),false).unwrap();
+        let retry=create(&app.db,&run,&args).unwrap();
+        assert!(shown(&retry));assert_eq!(record(&app.db.0.lock().unwrap(),&retry).unwrap()["remote_draft_preview"],true);
     }
     #[test]
     fn push_cancels_email_review_without_allowing_send_or_losing_receipt() {
@@ -1320,6 +1334,20 @@ mod tests {
         assert!(update(&app,&id,&json!({"action":"approve","revision":rev})).is_err());
     }
 
+    #[tokio::test]
+    async fn a_draft_request_steered_into_a_run_still_holds_email_for_review() {
+        let (app, bot, run, args, id) = fixture();
+        let rev = pending(&app, &run, &args);
+        update(&app,&id,&json!({"action":"approve","revision":rev,"choice":"always_allow_email"})).unwrap();
+        let quick=|| tokio::time::timeout(std::time::Duration::from_millis(400), crate::runtime::approve_required(&app, &bot, &run, "claude_connector", &args, false));
+        // Allowed without asking: the original request was a plain send.
+        assert!(quick().await.unwrap().unwrap());
+        let source = app.db.chat_send(&run.chat_id, "Actually draft a reply to Bob first", &[]).unwrap().remove(0);
+        app.db.request_steering(&source, &run.id).unwrap();
+        app.db.offer_followups(&run).unwrap().unwrap();
+        // Now the send waits for the person's review instead of going out.
+        assert!(quick().await.is_err());
+    }
     #[test]
     fn email_permission_is_send_only_and_scoped_and_revocation_wins() {
         let (app, bot, run, args, id) = fixture();
