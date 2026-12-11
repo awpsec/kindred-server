@@ -53,7 +53,7 @@ class CodexPackage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);archive=root/'package.tar.gz';self.archive(archive)
             staged=root/'staged';package.extract(archive,staged)
-            self.enterContext(patch.dict(package.CHECKER, {'check':lambda entry: package.validate(entry.parent.parent)}))
+            self.enterContext(patch.dict(package.CHECKER, {'check':lambda entry,**_: package.validate(entry.parent.parent)}))
             entry=root/'media/codex';package.publish(staged,root/'media/codex-runtime',entry)
             target=root/'prefix/bin/codex';target.parent.mkdir(parents=True);target.write_bytes(b'previous CLI')
             package.install(entry,target);installed=target.resolve().parent.parent
@@ -76,6 +76,39 @@ class CodexPackage(unittest.TestCase):
             self.archive(archive,extra=extra)
             with self.assertRaises(ValueError):package.extract(archive,root/'unsafe')
 
+    def test_new_official_files_do_not_block_updates(self):
+        # 0.165 added codex-exec-server and broke updates until Kindred shipped.
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);archive=root/'package.tar.gz'
+            extra=tarfile.TarInfo('bin/codex-future-helper');extra.size=3;extra.mode=0o755
+            self.archive(archive,extra=extra);package.extract(archive,root/'staged')
+            self.assertTrue((root/'staged/bin/codex-future-helper').is_file())
+
+    def test_publish_requires_the_app_server_handshake(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);archive=root/'package.tar.gz';self.archive(archive)
+            staged=root/'staged';package.extract(archive,staged);calls=[]
+            def check(entry,**options):calls.append(options);package.validate(entry.parent.parent)
+            with patch.dict(package.CHECKER,{'check':check}):package.publish(staged,root/'runtime',root/'bin/codex')
+            self.assertEqual(calls,[{'handshake':True}])
+
+    def test_current_release_skips_the_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);installed=root/'lib/kindred'/('codex-runtime-'+package.VERSION)/'bin/codex'
+            installed.parent.mkdir(parents=True);installed.write_bytes(b'cli')
+            target=root/'bin/codex';target.parent.mkdir();target.symlink_to(installed)
+            reply=io.BytesIO(json.dumps({'tag_name':'rust-v'+package.VERSION,'prerelease':False,'draft':False}).encode())
+            with patch.object(package,'VERSION',package.VERSION),patch.object(package.urllib.request,'urlopen',return_value=reply),\
+                 patch.dict(package.CHECKER,{'check':lambda entry,**_:None}),patch.object(package,'download') as download:
+                package.update(target)
+            download.assert_not_called()
+            def unhealthy(entry,**_):raise ValueError('damaged')
+            reply=io.BytesIO(json.dumps({'tag_name':'rust-v'+package.VERSION,'prerelease':False,'draft':False}).encode())
+            with patch.object(package,'VERSION',package.VERSION),patch.object(package.urllib.request,'urlopen',return_value=reply),\
+                 patch.dict(package.CHECKER,{'check':unhealthy}),patch.object(package,'download') as download,patch.object(package,'install'):
+                package.update(target)
+            download.assert_called_once()
+
     def test_missing_code_mode_host_never_replaces_existing_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);archive=root/'package.tar.gz';self.archive(archive,omit='bin/codex-code-mode-host')
@@ -88,7 +121,7 @@ class CodexPackage(unittest.TestCase):
             root=Path(directory);archive=root/'package.tar.gz';self.archive(archive)
             staged=root/'staged';package.extract(archive,staged)
             target=root/'prefix/bin/codex';target.parent.mkdir(parents=True);target.write_bytes(b'previous CLI')
-            def broken(entry):raise ValueError('tool round trip failed')
+            def broken(entry,**_):raise ValueError('tool round trip failed')
             with patch.dict(package.CHECKER, {'check':broken}),self.assertRaisesRegex(ValueError,'round trip'):
                 package.install(staged/'bin/codex',target)
             self.assertEqual(target.read_bytes(),b'previous CLI')

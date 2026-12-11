@@ -107,8 +107,8 @@ fn codex_home(slot: &str) -> Result<String> {
 }
 fn scoped_guest_command(binary: &str, home: &str) -> String {
     // The VM config validates binary as a single safe executable path.
-    // A successful initialize/account read does not exercise code mode.
-    // This check uses no credentials, model calls or real Kindred tools.
+    // The package check confirms the complete official runtime and that its
+    // helpers start here; it uses no credentials, model calls or Kindred tools.
     let store = if home.ends_with("/codex") {
         ""
     } else {

@@ -26,11 +26,13 @@ def extract(archive,root):
             if member.isdir():continue
             path=PurePosixPath(member.name)
             safe=not path.is_absolute() and '..' not in path.parts and str(path)==member.name
-            allowed=member.name in (*FILES, 'bin/codex-exec-server') or member.name.startswith('codex-resources/')
-            if not safe or not allowed or not member.isfile() or member.name in members:
+            # The archive matched the official release digest. Accept the files
+            # OpenAI adds over time; only links, special files and unsafe paths fail.
+            if not safe or not member.isfile() or member.name in members:
                 raise ValueError('Unexpected Codex package member: '+member.name)
-            if not 0<member.size<=512*1024*1024:raise ValueError('Invalid Codex package member size')
+            if not 0<=member.size<=512*1024*1024:raise ValueError('Invalid Codex package member size')
             members[member.name]=member
+        if sum(member.size for member in members.values())>2*1024**3:raise ValueError('Codex package is too large')
         if not set(FILES[:-1]).issubset(members):raise ValueError('Official Codex package is incomplete')
         for name,member in members.items():
             target=root/name;target.parent.mkdir(parents=True,exist_ok=True)
@@ -50,9 +52,9 @@ def publish(source,destination,target):
         with tempfile.TemporaryDirectory(prefix='.codex-stage-',dir=destination.parent) as temporary:
             staged=Path(temporary)/'runtime';shutil.copytree(source,staged)
             os.replace(staged,destination)
-    # Test the actual destination filesystem/runtime before switching the CLI.
-    # This catches noexec mounts, damaged binaries and broken tool transport.
-    CHECKER['check'](destination/'bin/codex')
+    # Test the actual destination filesystem/runtime before switching the CLI:
+    # noexec mounts, damaged binaries and an app-server Kindred cannot initialize.
+    CHECKER['check'](destination/'bin/codex',handshake=True)
     target.parent.mkdir(parents=True,exist_ok=True)
     link=target.with_name('.'+target.name+'-'+uuid.uuid4().hex)
     try:
@@ -84,6 +86,14 @@ def install(source,target):
         os.replace(link,helper)
     finally:link.unlink(missing_ok=True)
 
+def current(target):
+    # Skip the download when the selected release is already installed and healthy.
+    installed=target.parent.parent/'lib/kindred'/('codex-runtime-'+VERSION)/'bin/codex'
+    try:
+        if target.resolve(strict=True)!=installed.resolve(strict=True):return False
+        CHECKER['check'](installed);return True
+    except Exception:return False
+
 def update(target):
     global VERSION
     request=urllib.request.Request('https://api.github.com/repos/openai/codex/releases/latest',headers={'User-Agent':'Kindred-update'})
@@ -92,6 +102,8 @@ def update(target):
     if release.get('prerelease') or release.get('draft') or not re.fullmatch(r'rust-v[0-9]+\.[0-9]+\.[0-9]+',tag):
         raise ValueError('Expected an official stable Codex release')
     VERSION=tag.removeprefix('rust-v')
+    if current(target):
+        print('Codex '+VERSION+' is already current');return
     with tempfile.TemporaryDirectory() as directory:
         staged=Path(directory)/'codex'
         download(staged)

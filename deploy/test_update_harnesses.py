@@ -47,7 +47,7 @@ class Updates(unittest.TestCase):
     def test_absent_pi_is_optional(self):
         with tempfile.TemporaryDirectory() as directory,patch.object(m,'run') as run:
             m.pi(Path(directory)/'absent');run.assert_not_called()
-    def test_guest_updates_both_providers_after_checks_and_preserves_credentials(self):
+    def test_guest_updates_each_provider_independently_and_preserves_credentials(self):
         import io,tarfile,hashlib,base64
         archive=io.BytesIO()
         with tarfile.open(fileobj=archive,mode='w:gz') as tar:
@@ -61,14 +61,15 @@ class Updates(unittest.TestCase):
                 calls=[]
                 def run(args,**kwargs):
                     args=[str(a) for a in args];calls.append(args)
-                    self.assertEqual(current.resolve(),old)
+                    if args[0].endswith('/claude'):self.assertEqual(current.resolve(),old)  # verified before its switch
                     if 'venv' in args:Path(args[-1]).mkdir()
                     if args[0].endswith('/bin/kimi') and fail:raise RuntimeError('Kimi check failed')
                 info=[{'dist':{'tarball':'https://registry.npmjs.org/package','integrity':'sha512-'+base64.b64encode(hashlib.sha512(data).digest()).decode()}},{'info':{'version':'9.8.7'}}]
                 with patch.object(m,'metadata',side_effect=info),patch.object(m.urllib.request,'urlopen',return_value=io.BytesIO(data)),patch.object(m,'run',side_effect=run):
                     if fail:
+                        # Kimi's failure must not hold back a verified Claude update.
                         with self.assertRaises(RuntimeError):m.guest(root)
-                        self.assertEqual(current.resolve(),old)
+                        self.assertEqual(current.read_text(),'cli')
                         self.assertFalse((root/'kimi-current').exists())
                     else:
                         m.guest(root)
@@ -76,6 +77,15 @@ class Updates(unittest.TestCase):
                         self.assertEqual((root/'kimi-current').resolve(),root/'kimi-update-9.8.7')
                 self.assertEqual(credentials.read_text(),'unchanged')
                 self.assertEqual(len(calls),4)
+
+    def test_current_claude_skips_the_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);old=root/'old';old.write_text('known good');(root/'claude-current').symlink_to(old)
+            with patch.object(m,'metadata',return_value={'version':'2.1.300','dist':{}}),patch.object(m,'reported_version',return_value='2.1.300'),\
+                 patch.object(m.urllib.request,'urlopen') as download:
+                m.claude(root)
+            download.assert_not_called()
+            self.assertEqual((root/'claude-current').resolve(),old)
 
     def test_invalid_claude_digest_never_switches_provider(self):
         import io
