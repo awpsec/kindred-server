@@ -344,6 +344,8 @@ pub fn build(
         "available_conversations":memberships,"recent_shared_conversations":shared,
         "context_limits":"Context is destination-scoped. Private memory and other conversations are withheld in shared destinations. Other bots' memories and private DMs are excluded. chats_list and chat_read retrieve membership-scoped history, including the bot's own prior posts. Empty groups are real conversations. Excerpts may be shortened; omitted history is not proof of absence. Preserve attribution and audience privacy."
     });
+    let notes = crate::memory_notes::context(&app.db, run)?;
+    if !notes.is_null() { packet["bot"]["memory_notes"] = notes; }
     if bot.profile.initiative { packet["bot"]["initiative_enabled"] = json!(true); }
     if !initiative.is_null() { packet["initiative"] = initiative.clone(); }
     if let Some(recovery)=app.db.followup_recovery(run)? {packet["followup_delivery_recovery"]=recovery;}
@@ -454,6 +456,14 @@ mod tests {
         let p = packet(&compact);
         assert_eq!(p["guide_tier"], "core_with_reference_tool");
         assert_eq!(p["bot"]["durable_memory"], b.memory);
+        assert!(p["bot"].get("memory_notes").is_none());
+        // Memory notes reach the owner DM prompt, newest first, in every tier.
+        crate::memory_maintenance::remember(&app.db, &run, &json!({"scope":"archive","text":"Invoices go out on Fridays.\nThe Pioneer contact is Dana."})).unwrap();
+        for window in [None, Some(32768)] {
+            let notes = &packet(&build(&app, &b, &run, &tools, window).unwrap())["bot"]["memory_notes"];
+            assert_eq!(notes["total"], 2);
+            assert!(notes["items"][0].as_str().unwrap().ends_with("The Pioneer contact is Dana."));
+        }
         assert_eq!(p["bot"]["role_instructions"], b.instructions);
         assert_eq!(p["bot"]["configured_model_selector"], b.model);
         assert!(!full.contains("OTHER_PRIVATE_MEMORY_SENTINEL"));

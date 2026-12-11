@@ -58,6 +58,7 @@ mod harness_native;
 #[cfg(test)]
 mod harness_context_tests;
 mod memory_maintenance;
+mod memory_notes;
 #[cfg(test)]
 mod continuity_tests;
 mod visual_panels;

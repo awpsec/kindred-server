@@ -308,6 +308,7 @@ impl Db {
         crate::harness_native::migrate(&c)?;
         crate::initiative_followups::init(&c)?;
         crate::memory_maintenance::migrate(&c)?;
+        crate::memory_notes::migrate(&c)?;
         crate::work_rules::migrate(&c)?;
         crate::visual_panels::migrate(&c)?;
         crate::workspace_artifacts::migrate(&c)?;

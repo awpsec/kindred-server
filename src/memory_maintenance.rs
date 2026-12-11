@@ -121,7 +121,7 @@ fn valid_session(c: &Connection, run: &Run) -> Result<()> {
     ensure!(c.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND bot_id=? AND chat_id=?)", params![run.id,run.bot_id,run.chat_id], |r| r.get::<_,bool>(0))?, "Memory belongs to this bot and conversation only");
     Ok(())
 }
-fn private_valid(c: &Connection, run: &Run) -> Result<()> {
+pub(crate) fn private_valid(c: &Connection, run: &Run) -> Result<()> {
     ensure!(private(run), "Private memory is available only in your owner DM");
     valid_session(c, run)?;
     ensure!(!invalid(c, &run.bot_id)?, "Private memory is invalidated; reconstruct from allowed sources before compacting or reading archives");
@@ -169,13 +169,14 @@ fn remember_archive(db: &Db, run: &Run, args: &Value, text: &str, mode: &str) ->
         let old=old.as_i64().ok_or_else(||anyhow::anyhow!("replaces must be an archive_id"))?;
         ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM memory_archive WHERE id=? AND bot_id=? AND status='active')",params![old,run.bot_id],|r|r.get::<_,bool>(0))?,"Archived memory {old} is unavailable");
     }
-    let id=archive_insert(&tx,&run.bot_id,text,"remember",&run.id)?;
+    // New details go to the note log (OptMem); a correction retires the old entry.
     if let Some(old)=replaces.and_then(Value::as_i64) {
-        if old!=id { tx.execute("UPDATE memory_archive SET status='superseded',replaced_by=? WHERE id=? AND bot_id=?",params![id,old,run.bot_id])?; }
+        tx.execute("UPDATE memory_archive SET status='superseded' WHERE id=? AND bot_id=?",params![old,run.bot_id])?;
     }
-    let total=archive_count(&tx,&run.bot_id)?;
+    let ids=crate::memory_notes::save(&tx,&run.bot_id,&run.id,text)?;
+    let compress=crate::memory_notes::next(&tx,run)?;
     tx.commit()?;
-    Ok(json!({"saved":true,"scope":"archive","archive_id":id,"archive_entries":total,"text":"Saved to the archive. It is searchable with memory_search and recalled automatically in your owner DM when relevant."}))
+    Ok(json!({"saved":true,"scope":"archive","note_ids":ids,"compress":compress,"text":"Saved as memory notes. They appear in bot.memory_notes in your owner DM and memory_search finds them word for word."}))
 }
 
 pub fn remember(db: &Db, run: &Run, args: &Value) -> Result<Value> {
@@ -343,6 +344,10 @@ pub fn recall(db: &Db, run: &Run) -> Result<Value> {
 
 /// Owner-DM search across the archive. An empty query lists the newest entries.
 pub fn search(db: &Db, run: &Run, args: &Value) -> Result<Value> {
+    // A note range ("#16-31") opens that summary into its halves.
+    if let Some(node)=args["query"].as_str().map(str::trim).filter(|q|q.starts_with('#') && q[1..].contains('-') && !q.contains(' ')) {
+        return crate::memory_notes::zoom(db,run,&json!({"node":node}));
+    }
     let c=db.0.lock().unwrap();
     private_valid(&c,run)?;
     let limit=args["limit"].as_i64().unwrap_or(8).clamp(1,20);
@@ -352,30 +357,38 @@ pub fn search(db: &Db, run: &Run, args: &Value) -> Result<Value> {
         c.prepare("SELECT id,created,origin,body FROM memory_archive WHERE bot_id=? AND status='active' ORDER BY id DESC LIMIT ? OFFSET ?")?
             .query_map(params![run.bot_id,limit,offset],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<Vec<(i64,i64,String,String)>>>()?
     } else {
-        let Some(fts)=fts_query(query) else { return Ok(json!({"items":[],"archive_entries":archive_count(&c,&run.bot_id)?,"text":"Use distinctive words of three or more letters."})); };
+        let Some(fts)=fts_query(query) else { return Ok(json!({"notes":crate::memory_notes::search(&c,run,query,offset)?,"items":[],"archive_entries":archive_count(&c,&run.bot_id)?})); };
         archive_matches(&c,&run.bot_id,&fts,limit,offset)?
     };
     let more=rows.len() as i64==limit;
     let items:Vec<Value>=rows.iter().map(|(id,created,origin,body)| { let mut v=excerpt(*id,*created,body,EXCERPT_BYTES); v["origin"]=json!(origin); v }).collect();
-    Ok(json!({"items":items,"next_offset":if more {Some(offset+limit)} else {None},"archive_entries":archive_count(&c,&run.bot_id)?,"instructions":"Read a shortened entry with memory_read(archive_id). Correct an entry with remember(scope=archive,replaces=archive_id). Historical context, not current authority."}))
+    let notes=crate::memory_notes::search(&c,run,query,args["notes_offset"].as_i64().unwrap_or(offset).max(0))?;
+    Ok(json!({"notes":notes,"items":items,"next_offset":if more {Some(offset+limit)} else {None},"archive_entries":archive_count(&c,&run.bot_id)?,"instructions":"Read a shortened entry with memory_read(archive_id). Correct an entry with remember(scope=archive,replaces=archive_id). Historical context, not current authority."}))
 }
 
 /// Owner-facing archive listing for the memory editor.
 pub fn owner_archive(db: &Db, bot: &str, query: &str, offset: i64) -> Result<Value> {
     let c=db.0.lock().unwrap();
     let limit=50;
-    let rows=match fts_query(query) {
-        Some(fts) if !query.trim().is_empty() => archive_matches(&c,bot,&fts,limit,offset)?,
+    // Memory notes come first (newest first), then the older archive entries.
+    let note_count=crate::memory_notes::owner_count(&c,bot,query)?;
+    let mut items=crate::memory_notes::owner_list(&c,bot,query,limit,offset)?;
+    let archive_offset=(offset-note_count).max(0);
+    let archive_limit=limit-items.len() as i64;
+    let rows=if archive_limit==0 { vec![] } else { match fts_query(query) {
+        Some(fts) if !query.trim().is_empty() => archive_matches(&c,bot,&fts,archive_limit,archive_offset)?,
         _ => c.prepare("SELECT id,created,origin,body FROM memory_archive WHERE bot_id=? AND status='active' ORDER BY id DESC LIMIT ? OFFSET ?")?
-            .query_map(params![bot,limit,offset],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?,
-    };
-    let more=rows.len() as i64==limit;
-    let items:Vec<Value>=rows.into_iter().map(|(id,created,origin,body)| json!({"id":id,"created":created,"origin":origin,"text":body})).collect();
-    Ok(json!({"items":items,"total":archive_count(&c,bot)?,"next_offset":if more {Some(offset+limit)} else {None}}))
+            .query_map(params![bot,archive_limit,archive_offset],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?,
+    }};
+    items.extend(rows.into_iter().map(|(id,created,origin,body):(i64,i64,String,String)| json!({"id":id,"created":created,"origin":origin,"text":body})));
+    let more=items.len() as i64==limit;
+    Ok(json!({"items":items,"total":archive_count(&c,bot)?+crate::memory_notes::owner_count(&c,bot,"")?,"next_offset":if more {Some(offset+limit)} else {None}}))
 }
 /// The owner can delete an archive entry outright; it is never recalled again.
+/// Memory notes are listed with negative ids (-(index+1)).
 pub fn owner_archive_remove(db: &Db, bot: &str, id: i64) -> Result<()> {
     let c=db.0.lock().unwrap();
+    if id<0 { return crate::memory_notes::owner_remove(&c,bot,-id-1); }
     ensure!(c.execute("DELETE FROM memory_archive WHERE id=? AND bot_id=? AND status='active'",params![id,bot])?==1,"Archived memory not found");
     Ok(())
 }
@@ -635,38 +648,42 @@ mod tests {
         assert!(read(&db,&shared,&json!({"archive_id":id})).is_err());
     }
     #[test]
-    fn archive_saves_work_anywhere_corrections_supersede_and_clears_withdraw_them() {
+    fn archive_saves_become_notes_corrections_supersede_and_clears_withdraw_them() {
         let (db,run)=fixture();
         let mut shared=run.clone();shared.chat_id="room".into();
         db.0.lock().unwrap().execute("UPDATE runs SET chat_id=? WHERE id=?",params![shared.chat_id,shared.id]).unwrap();
+        // Saves work from shared rooms, but the result shows nothing private there.
         let saved=remember(&db,&shared,&json!({"scope":"archive","mode":"append","text":"Client portal moved to portal.example.test"})).unwrap();
-        assert_eq!(saved["scope"],"archive");
+        assert_eq!(saved["scope"],"archive");assert_eq!(saved["note_ids"],json!([0]));assert!(saved["compress"].is_null());
         assert_eq!(db.bot(&run.bot_id).unwrap().memory,"");
-        let first=saved["archive_id"].as_i64().unwrap();
+        assert!(archive_bodies(&db,&run.bot_id).is_empty());
+        // A legacy archive entry can still be corrected from the owner DM.
+        let first=archive_insert(&db.0.lock().unwrap(),&run.bot_id,"Legacy portal detail","remember","").unwrap();
         assert!(remember(&db,&shared,&json!({"scope":"archive","text":"Portal moved again","replaces":first})).is_err());
         assert!(remember(&db,&shared,&json!({"scope":"archive","mode":"replace","text":"x"})).is_err());
         let dm=dm_run(&db,&run.bot_id,"Portal moved again");
-        let second=remember(&db,&dm,&json!({"scope":"archive","text":"Client portal moved to portal2.example.test","replaces":first})).unwrap();
-        assert_eq!(archive_bodies(&db,&run.bot_id),vec!["Client portal moved to portal2.example.test".to_owned()]);
-        let old=read(&db,&dm,&json!({"archive_id":first})).unwrap();
-        assert_eq!(old["status"],"superseded");assert_eq!(old["replaced_by"],second["archive_id"]);
-        // Recent saves are recalled even when the request shares no words.
-        assert_eq!(recall(&db,&dm_run(&db,&run.bot_id,"hi")).unwrap()["recent"][0]["archive_id"],second["archive_id"]);
-        // Owner deletion removes the entry entirely.
+        remember(&db,&dm,&json!({"scope":"archive","text":"Client portal moved to portal2.example.test","replaces":first})).unwrap();
+        assert!(archive_bodies(&db,&run.bot_id).is_empty());
+        assert_eq!(read(&db,&dm,&json!({"archive_id":first})).unwrap()["status"],"superseded");
+        let notes=crate::memory_notes::context(&db,&dm).unwrap();
+        assert_eq!(notes["total"],2);
+        assert!(notes["items"][0].as_str().unwrap().ends_with("portal2.example.test"));
+        assert_eq!(search(&db,&dm,&json!({"query":"portal2"})).unwrap()["notes"]["items"].as_array().unwrap().len(),1);
+        // The owner editor lists notes (negative ids) and can delete them.
         let listed=owner_archive(&db,&run.bot_id,"portal2",0).unwrap();
         assert_eq!(listed["items"].as_array().unwrap().len(),1);
-        owner_archive_remove(&db,&run.bot_id,second["archive_id"].as_i64().unwrap()).unwrap();
-        assert_eq!(owner_archive(&db,&run.bot_id,"",0).unwrap()["total"],0);
-        // An explicit clear of core withdraws the archive with it.
-        remember(&db,&dm,&json!({"scope":"archive","text":"Another detail"})).unwrap();
+        owner_archive_remove(&db,&run.bot_id,listed["items"][0]["id"].as_i64().unwrap()).unwrap();
+        assert_eq!(owner_archive(&db,&run.bot_id,"",0).unwrap()["total"],1);
+        // An explicit clear of core withdraws notes with it.
         db.save_bot_text(&run.bot_id,"memory","Core",None).unwrap();
         db.save_bot_text(&run.bot_id,"memory","",None).unwrap();
-        assert!(archive_bodies(&db,&run.bot_id).is_empty());
-        // A source invalidation quarantines the archive along with the base.
+        assert!(crate::memory_notes::context(&db,&dm_run(&db,&run.bot_id,"hi")).unwrap().is_null());
+        // A source invalidation hides notes along with the base.
+        let dm=dm_run(&db,&run.bot_id,"Quarantined detail");
         remember(&db,&dm,&json!({"scope":"archive","text":"Quarantined detail"})).unwrap();
         db.0.lock().unwrap().execute("INSERT INTO continuity_memory_guard VALUES(?,1)",[&run.bot_id]).unwrap();
-        assert!(archive_bodies(&db,&run.bot_id).is_empty());
-        assert!(recall(&db,&dm_run(&db,&run.bot_id,"Quarantined detail")).unwrap().is_null());
+        assert!(crate::memory_notes::context(&db,&dm).unwrap().is_null());
+        assert!(search(&db,&dm,&json!({"query":"Quarantined"})).is_err());
     }
     #[test]
     fn upgrade_moves_stranded_pending_additions_into_the_archive_once() {
@@ -923,8 +940,7 @@ mod tests {
             } else {
                 assert_eq!(context(&destination,&run).unwrap()["pending_count"],1);
                 assert_eq!(all_memory(&destination,&run,json!({"snapshot_id":snap["snapshot_id"]})),append(&"a".repeat(63000),&"b".repeat(2000)));
-                assert_eq!(archive_bodies(&destination,&run.bot_id),vec!["Archived engagement detail".to_owned()]);
-                assert_eq!(search(&destination,&run,&json!({"query":"engagement"})).unwrap()["items"].as_array().unwrap().len(),1);
+                assert_eq!(search(&destination,&run,&json!({"query":"engagement"})).unwrap()["notes"]["items"].as_array().unwrap().len(),1);
             }
         }
     }
