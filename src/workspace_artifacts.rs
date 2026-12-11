@@ -136,12 +136,14 @@ impl Db {
   let mut c=self.0.lock().unwrap();let tx=c.transaction()?;let mut v=record(&tx,id)?;writable(&tx,v["chat_id"].as_str().unwrap())?;
   let revision=v["revision"].as_i64().unwrap();ensure!(patch["expected_revision"].as_i64()==Some(revision),"Artifact changed. Reload and merge your edits before saving");
   ensure!(v["archived"]!=true||patch["reopen"]==true,"Artifact is archived. Reopen it before editing");
+  // Reopening, archiving or filing an artifact is not an update the chat should announce.
+  let content=|v:&Value|["title","language","source","state","kind","file"].map(|k|v.get(k).cloned().unwrap_or(Value::Null));let before=content(&v);
   if v["language"]=="file"{ensure!(["language","source","state","kind"].iter().all(|k|patch.get(k).is_none()),"Original files are read-only. Publish a replacement attachment or create a separate editable document");if let Some(file)=artifact_body_file(&tx,v["chat_id"].as_str().unwrap(),patch)?{v["file"]=file;v["kind"]=json!(if v["file"]["extension"]=="xlsx"{"sheet"}else{"document"});}}else{ensure!(patch.get("file_id").is_none(),"Keep the editable review copy; publish the original as a separate artifact");}
   for k in ["title","language","source","state","kind","folder"]{if let Some(x)=patch.get(k){v[k]=x.clone();}}validate(&v)?;register_folder(&tx,v["folder"].as_str().unwrap_or(""))?;
   let mut body=json!({"created_by":v.get("created_by").cloned().unwrap_or(Value::Null),"folder":v.get("folder").cloned().unwrap_or(json!("")),"title":v["title"],"language":v["language"],"source":v["source"],"state":v["state"],"kind":v.get("kind").cloned().unwrap_or(json!(if v["language"]=="markdown" {"document"}else{"app"}))});if v["language"]=="file"{body["file"]=v["file"].clone();}let now=db::now();
   tx.execute("UPDATE workspace_artifacts SET body=?,revision=revision+1,updated=?,archived=? WHERE id=?",params![body.to_string(),now,patch["archive"]==true,id])?;
   tx.execute("INSERT INTO workspace_artifact_versions VALUES(?,?,?,?)",params![id,revision+1,body.to_string(),now])?;
-  let v=record(&tx,id)?;publish(&tx,&v)?;tx.commit()?;Ok(v)
+  let changed=content(&v)!=before;let v=record(&tx,id)?;if changed{publish(&tx,&v)?;}tx.commit()?;Ok(v)
  }
  pub fn workspace_artifact_file(&self,id:&str,revision:i64)->Result<(Value,Vec<u8>)>{
   let c=self.0.lock().unwrap();let current=record(&c,id)?;ensure!(revision>0&&revision<=current["revision"].as_i64().unwrap(),"Artifact revision not found");
@@ -290,7 +292,8 @@ pub async fn update(State(app):State<Shared>,Path(id):Path<String>,Json(patch):J
   let reopened=db.workspace_artifact_update(id,&json!({"expected_revision":2,"reopen":true})).unwrap();assert_eq!(reopened["archived"],false);assert_eq!(reopened["source"],a["source"]);
   assert!(Db::open(":memory:").unwrap().workspace_artifact_read(id).is_err());
   let messages=db.chat_messages(&run.chat_id).unwrap();let events:Vec<_>=messages.iter().filter(|m|m["kind"]=="workspace_artifact").collect();
-  assert_eq!(events.len(),3);assert_eq!(events[0]["artifact_action"],"created");assert!(events[1..].iter().all(|m|m["artifact_action"]=="updated"));
+  // Create and the real edit are announced; reopening the archived artifact is not.
+  assert_eq!(events.len(),2);assert_eq!(events[0]["artifact_action"],"created");assert!(events[1..].iter().all(|m|m["artifact_action"]=="updated"));
  }
  #[tokio::test]
  async fn folder_and_export_keep_latest_human_edits(){
