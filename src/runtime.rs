@@ -328,7 +328,7 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         (
             "remember",
-            "Save lasting facts before acknowledging. scope core (default): standing rules, preferences, responsibilities. archive: details, IDs, history; recalled when relevant. Append new facts; replace core only after full memory_read in owner DM or to reconstruct. ≤64KB; no secrets. Action scope: work_rule_save.",
+            "Save lasting facts before acknowledging. scope core (default): standing rules, preferences, responsibilities. archive: details, IDs, history. Append new facts; replace core only after full memory_read in owner DM or to reconstruct. ≤64KB; no secrets. Action scope: work_rule_save.",
             json!({"text":{"type":"string","minLength":1,"description":"Memory text goes here, not in body/content."},"scope":{"type":"string","enum":["core","archive"]},"mode":{"type":"string","enum":["append","replace"]},"replaces":{"type":"integer"}}),
             vec!["text"],
         ),
@@ -510,7 +510,7 @@ pub fn tool_specs() -> Vec<Value> {
         (
             "memory_compact",
             "Owner-DM core curation: prepare {}; read every snapshot page; commit drop_blocks and/or exact edits, or text; aim 16KB, max 20KB. Removed blocks are archived.",
-            json!({"snapshot_id":{"type":"string"},"text":{"type":"string","maxLength":128000},"draft_id":{"type":"string"},"drop_blocks":{"type":"array","items":{"type":"integer"}},"edits":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"find":{"type":"string","minLength":1},"replace":{"type":"string"}},"required":["find","replace"],"additionalProperties":false}}}),
+            json!({"node":{"type":"string"},"snapshot_id":{"type":"string"},"text":{"type":"string","maxLength":128000},"draft_id":{"type":"string"},"drop_blocks":{"type":"array","items":{"type":"integer"}},"edits":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"find":{"type":"string","minLength":1},"replace":{"type":"string"}},"required":["find","replace"],"additionalProperties":false}}}),
             vec![],
         ),
         (
@@ -1010,7 +1010,9 @@ async fn call_tool_inner(
         "memory_history" => json!({"text":crate::memory_maintenance::history(&app.db,run,&args)?.to_string()}),
         "memory_search" => json!({"text":crate::memory_maintenance::search(&app.db,run,&args)?.to_string()}),
         "memory_compact" => {
-            let result=if args.as_object().is_some_and(|v|v.is_empty()) {
+            let result=if args["node"].is_string() {
+                crate::memory_notes::compress(&app.db,run,&args)?
+            } else if args.as_object().is_some_and(|v|v.is_empty()) {
                 crate::memory_maintenance::snapshot(&app.db,run)?
             } else { crate::memory_maintenance::compact(&app.db,run,&args)? };
             json!({"text":result.to_string()})

@@ -82,6 +82,8 @@ const TABLES: &[&str] = &[
     "memory_snapshots",
     "memory_versions",
     "memory_archive",
+    "memory_notes",
+    "memory_note_tree",
     "continuity_obligations",
     "initiative_followups",
     "continuity_sessions",
@@ -324,6 +326,8 @@ impl Db {
                     | "memory_overflow"
                     | "memory_snapshots"
                     | "memory_archive"
+                    | "memory_notes"
+                    | "memory_note_tree"
                     | "continuity_obligations"
                     | "initiative_followups"
                     | "continuity_sessions"
@@ -370,6 +374,8 @@ impl Db {
                     | "memory_overflow"
                     | "memory_snapshots"
                     | "memory_archive"
+                    | "memory_notes"
+                    | "memory_note_tree"
                     | "continuity_obligations"
                     | "initiative_followups"
                     | "continuity_sessions"

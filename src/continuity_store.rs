@@ -626,6 +626,8 @@ pub fn budget_packet(
         "/referenced_commands/items",
         "/bot/recalled_memory/recent",
         "/bot/recalled_memory/relevant",
+        // Oldest memory notes go first; the view is stored newest first.
+        "/bot/memory_notes/items",
         "/bot/durable_memory",
         // Recent corrections and completion records outrank recalled history.
         // Role instructions and the compact memory prefix are never trimmed.
