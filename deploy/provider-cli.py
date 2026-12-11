@@ -398,7 +398,12 @@ def environment(provider):
 
 # The CLI reports quota changes during a turn. Store only its current, bounded
 # numeric projection per identity/window. Atomic replacement handles parallel bots.
-QUOTA_WINDOWS = {'five_hour': (300, '5 hours'), 'seven_day': (10080, 'Weekly')}
+QUOTA_TTL = 60
+QUOTA_WINDOWS = {
+    'five_hour': (300, '5 hours'), 'seven_day': (10080, 'Weekly'),
+    'seven_day_opus': (10080, 'Weekly · Opus'), 'seven_day_sonnet': (10080, 'Weekly · Sonnet'),
+    'seven_day_oauth_apps': (10080, 'Weekly · OAuth apps'),
+}
 
 def claude_quota(env, identity, info=None):
     if not isinstance(identity, str) or not re.fullmatch(r'[0-9a-f]{64}', identity):
@@ -411,7 +416,7 @@ def claude_quota(env, identity, info=None):
             return []
         try:
             with tempfile.NamedTemporaryFile('w', dir=home, delete=False) as out:
-                json.dump([identity, used, reset], out)
+                json.dump([identity, used, reset, time.time()], out)
             os.replace(out.name, home / ('quota-' + kind + '.json'))
         except OSError:
             pass
@@ -419,8 +424,10 @@ def claude_quota(env, identity, info=None):
     windows = []
     for kind, (minutes, label) in QUOTA_WINDOWS.items():
         try:
-            owner, used, reset = json.loads((home / ('quota-' + kind + '.json')).read_text())
-            if owner == identity and reset > time.time() and 0 <= used <= 1:
+            owner, used, reset, observed = json.loads((home / ('quota-' + kind + '.json')).read_text())
+            now = time.time()
+            if (owner == identity and type(reset) is int and reset > now and 0 <= now - observed < QUOTA_TTL
+                    and type(used) in (int, float) and 0 <= used <= 1):
                 windows.append({'label': label, 'minutes': minutes, 'used': used, 'limit': 1, 'resets_at': reset})
         except (OSError, ValueError, TypeError):
             pass
@@ -437,23 +444,35 @@ def claude_usage_windows(reply):
     limits = reply.get('rate_limits') if isinstance(reply, dict) and reply.get('rate_limits_available') is True else None
     if not isinstance(limits, dict): return None
     windows = []
+    labels = set()
     def add(label, minutes, percent, reset=None):
         if type(percent) not in (int, float) or not 0 <= percent <= 1000: return
         window = {'label': label, 'minutes': minutes, 'used': min(percent, 100) / 100, 'limit': 1}
-        if epoch_seconds(reset): window['resets_at'] = epoch_seconds(reset)
+        timestamp = epoch_seconds(reset)
+        if timestamp is not None: window['resets_at'] = timestamp
         windows.append(window)
+        labels.add(label.casefold())
+    def add_plan(label, minutes, window):
+        if not isinstance(window, dict) or label.casefold() in labels: return
+        percent, precise = window.get('utilization'), window.get('utilization_precise')
+        # The CLI can report a precise value just under 100 even when the
+        # authoritative whole percentage says the window is exhausted.
+        if type(percent) in (int, float) and 0 <= percent < 100 and type(precise) in (int, float) and 0 <= precise < 100:
+            percent = precise
+        add(label, minutes, percent, window.get('resets_at'))
     for kind, (minutes, label) in QUOTA_WINDOWS.items():
-        window = limits.get(kind)
-        if isinstance(window, dict): add(label, minutes, window.get('utilization'), window.get('resets_at'))
+        add_plan(label, minutes, limits.get(kind))
     for window in limits.get('model_scoped') if isinstance(limits.get('model_scoped'), list) else []:
         name = window.get('display_name') if isinstance(window, dict) else None
-        if isinstance(name, str) and 0 < len(name) <= 64:
-            add('Weekly · ' + name, 10080, window.get('utilization'), window.get('resets_at'))
+        if isinstance(name, str) and 0 < len(name.strip()) <= 64:
+            add_plan('Weekly · ' + name.strip(), 10080, window)
     # Extra usage is a monthly spend cap; compare only amounts in the same currency and scale.
     spend, extra = limits.get('spend'), limits.get('extra_usage')
     used, cap = (spend.get('used'), spend.get('limit')) if isinstance(spend, dict) and spend.get('enabled') is True else (None, None)
-    if isinstance(used, dict) and isinstance(cap, dict) and used.get('currency') == cap.get('currency') and used.get('exponent') == cap.get('exponent') \
-            and type(used.get('amount_minor')) is int and type(cap.get('amount_minor')) is int and cap['amount_minor'] > 0:
+    if (isinstance(used, dict) and isinstance(cap, dict)
+            and isinstance(used.get('currency'), str) and used['currency'] and used['currency'] == cap.get('currency')
+            and type(used.get('exponent')) is int and used['exponent'] == cap.get('exponent')
+            and type(used.get('amount_minor')) is int and type(cap.get('amount_minor')) is int and cap['amount_minor'] > 0):
         add('Extra usage', None, 100 * used['amount_minor'] / cap['amount_minor'])
     elif isinstance(extra, dict) and extra.get('is_enabled') is True:
         spent, monthly = extra.get('used_credits'), extra.get('monthly_limit')
@@ -468,7 +487,10 @@ def claude_live_quota(env, identity):
     path = Path(env['HOME']) / 'quota-live.json'
     try:
         owner, checked, windows = json.loads(path.read_text())
-        if owner == identity and 0 <= time.time() - checked < 60 and isinstance(windows, list): return windows
+        now = time.time()
+        if (owner == identity and 0 <= now - checked < QUOTA_TTL and isinstance(windows, list)
+                and all(isinstance(w, dict) and ('resets_at' not in w or w['resets_at'] > now) for w in windows)):
+            return windows
     except (OSError, ValueError, TypeError):
         pass
     try:
@@ -478,9 +500,11 @@ def claude_live_quota(env, identity):
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
         return None
     if windows is None: return None
+    now = time.time()
+    windows = [w for w in windows if 'resets_at' not in w or w['resets_at'] > now]
     try:
         with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False) as out:
-            json.dump([identity, time.time(), windows], out)
+            json.dump([identity, now, windows], out)
         os.replace(out.name, path)
     except OSError:
         pass
@@ -564,15 +588,42 @@ def account(provider, action, payload):
         if connected and isinstance(data.get('email'), str):
             answer['email'] = data['email']
         if action == 'usage':
-            answer['windows'] = claude_live_quota(env, identity) or claude_quota(env, identity)
+            windows = claude_live_quota(env, identity)
+            # A successful empty result supersedes older observations. Only a
+            # failed probe may use a recent event for this same subscription.
+            if windows is None:
+                windows = claude_quota(env, identity)
+                if windows: answer['usage_cached'] = True
+            answer['windows'] = windows
         return answer
     # Use the pinned Kimi installation to read its own public account projection.
-    result = subprocess.run([str(KIMI / 'bin/python'), __file__, 'kimi-status'],
+    result = subprocess.run([str(KIMI / 'bin/python'), __file__, 'kimi-status', action],
                             env=env, cwd=env['HOME'], capture_output=True, timeout=25)
     if result.returncode: return {'installed': True, 'connected': False, 'message': 'Sign in to Kimi Code.'}
     return json.loads(result.stdout)
 
-async def kimi_status():
+def kimi_usage_windows(payload, parse):
+    # Kimi CLI 1.50's parser defaults a missing usage count to zero. Keep
+    # explicit zero, but never turn a limit alone into a full allowance.
+    def count(value):
+        if isinstance(value, str) and re.fullmatch(r'[0-9]{1,19}', value): return int(value)
+        if type(value) is int or (type(value) is float and value.is_integer()): return value
+        return None
+    def reported(row):
+        if not isinstance(row, dict): return False
+        if isinstance(row.get('detail'), dict): row = row['detail']
+        limit, used, left = (count(row.get(key)) for key in ('limit', 'used', 'remaining'))
+        if limit is None or limit <= 0: return False
+        if row.get('used') is not None: return used is not None and used >= 0
+        return left is not None and 0 <= left <= limit
+    usage = payload.get('usage')
+    raw = payload.get('limits')
+    limits = [r for r in raw if reported(r)] if isinstance(raw, list) else []
+    summary, limits = parse({'usage': usage if reported(usage) else None, 'limits': limits})
+    return [{'label': r.label, 'used': r.used, 'limit': r.limit, 'reset_hint': r.reset_hint}
+            for r in ([summary] if summary else []) + limits if r.reset_hint != 'reset']
+
+async def kimi_status(fetch_limits):
     from kimi_cli.config import load_config
     from kimi_cli.auth.oauth import OAuthManager
     from kimi_cli.ui.shell.usage import _usage_url, _fetch_usage, _parse_usage_payload
@@ -589,11 +640,11 @@ async def kimi_status():
         if not token: continue
         connected = True
         rows.append({'model': key, 'displayName': model.display_name or model.model})
-        if not windows:
+        if fetch_limits:
+            fetch_limits = False  # Models share the same Kimi Code account.
             try:
-                summary, limits = _parse_usage_payload(await _fetch_usage(url, token))
-                windows = [{'label': r.label, 'used': r.used, 'limit': r.limit, 'reset_hint': r.reset_hint}
-                           for r in ([summary] if summary else []) + limits]
+                payload = await asyncio.wait_for(_fetch_usage(url, token), timeout=10)
+                windows = kimi_usage_windows(payload, _parse_usage_payload)
             except Exception: pass
     emit({'installed': True, 'connected': connected, 'data': rows, 'windows': windows,
           'message': 'Kimi Code connected.' if connected else 'Sign in to Kimi Code.',
@@ -971,7 +1022,7 @@ if __name__ == '__main__':
         action = sys.argv[1]
         if action == 'mcp': asyncio.run(mcp_proxy(sys.argv[2]))
         elif action == 'context-capabilities': emit({'context_protocol':1,'providers':['claude-code']})
-        elif action == 'kimi-status': asyncio.run(kimi_status())
+        elif action == 'kimi-status': asyncio.run(kimi_status(sys.argv[2:] == ['usage']))
         elif action == 'kimi-config': kimi_config()
         else:
             provider = sys.argv[2]

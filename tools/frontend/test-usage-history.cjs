@@ -77,7 +77,7 @@ fs.mkdirSync(artifacts,{recursive:true});
   assert(statusPaths.every(key=>calls.get(key)),'Provider status must be prefetched before opening Usage.');
   // Reload the catalog while one prefetched account is still pending. A cache
   // entry with pending data must remain safe for Settings and the Usage catalog.
-  await p.locator('#settings-button').click();await p.locator('#settings-dialog').getByRole('button',{name:'Connections',exact:true}).click();
+  await (async()=>{await p.locator('#identity-button').click();await p.locator('#identity-menu').getByRole('menuitem',{name:'Settings',exact:true}).click();})();await p.locator('#settings-dialog').getByRole('button',{name:'Connections',exact:true}).click();
   await p.locator('.ai-account').nth(6).waitFor();assert((calls.get('/providers')||0)>=2);
   assert.equal(calls.get('/codex/account'),1,'Settings reuses an account check already in flight.');
   releaseInitialAccount();
@@ -87,7 +87,7 @@ fs.mkdirSync(artifacts,{recursive:true});
   const statusCounts=()=>Object.fromEntries(statusPaths.map(key=>[key,calls.get(key)||0]));
   const openUsage=async()=>{
    if(await p.locator('#identity-menu').count()===0)await p.locator('#identity-button').click();
-   await p.locator('#identity-menu').getByRole('button',{name:'Usage',exact:true}).hover();
+   await p.locator('#identity-menu').getByRole('menuitem',{name:'Usage',exact:true}).hover();
    await p.locator('.provider-usage-list').getByRole('button',{name:'OpenRouter',exact:true}).waitFor();
   };
   const knownCost=b=>b.reported_cost+b.estimated_cost;
@@ -211,7 +211,7 @@ fs.mkdirSync(artifacts,{recursive:true});
 
   await p.setViewportSize({width:390,height:844});
   if(!await p.locator('#identity-button').isVisible())await p.locator('#mobile-menu').click();
-  await p.locator('#identity-button').click();await p.locator('#identity-menu').getByRole('button',{name:'Usage',exact:true}).click();
+  await p.locator('#identity-button').click();await p.locator('#identity-menu').getByRole('menuitem',{name:'Usage',exact:true}).click();
   await p.locator('.provider-usage-list').getByRole('button',{name:'OpenRouter',exact:true}).click();await dialog.waitFor();await rows.nth(8).waitFor();
   for(const theme of ['dark','light']){
    await p.evaluate(value=>document.documentElement.dataset.theme=value,theme);await p.waitForTimeout(120);await assertBounds(dialog,390,844);
@@ -244,7 +244,7 @@ fs.mkdirSync(artifacts,{recursive:true});
   assert.deepEqual(statusCounts(),afterBackground,'Usage reuses the refreshed background snapshot.');
 
   // A connection change must outrun an older catalog snapshot already in flight.
-  await p.locator('#settings-button').click();await p.locator('#settings-dialog').getByRole('button',{name:'Connections',exact:true}).click();
+  await (async()=>{await p.locator('#identity-button').click();await p.locator('#identity-menu').getByRole('menuitem',{name:'Settings',exact:true}).click();})();await p.locator('#settings-dialog').getByRole('button',{name:'Connections',exact:true}).click();
   const openrouterCard=p.locator('.ai-account').filter({has:p.locator('summary strong',{hasText:'OpenRouter'})});
   await openrouterCard.waitFor();assert.equal(await openrouterCard.locator('.account-check').textContent(),'✓');
   const catalogBeforeDisconnect=calls.get('/providers')||0;

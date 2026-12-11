@@ -1,4 +1,5 @@
 """Protocol integration fixtures: no subscription, network or model charge."""
+import asyncio
 import json
 import os
 import importlib.util
@@ -7,7 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 HELPER = Path(__file__).with_name('provider-cli.py').resolve()
 spec=importlib.util.spec_from_file_location('bridge', HELPER)
@@ -36,7 +38,12 @@ class SubscriptionAccountIsolation(unittest.TestCase):
                         status=bridge.account('claude-code','usage',{})
                         self.assertEqual(status['email'],'work@example.test')
                         self.assertEqual(status['windows'][0]['used'],1)
+                        self.assertTrue(status['usage_cached'])
+                        with patch.object(bridge, 'claude_live_quota', return_value=[]):
+                            self.assertEqual(bridge.account('claude-code','usage',{})['windows'],[])
                         self.assertEqual(bridge.claude_quota(named,'b'*64),[])
+                    with patch.object(bridge.time,'time',return_value=161):
+                        self.assertEqual(bridge.claude_quota(named,identity),[])
                     with patch.object(bridge.time,'time',return_value=201):
                         self.assertEqual(bridge.account('claude-code','usage',{})['windows'],[])
                 self.assertEqual(bridge.account('claude-code','usage',{})['email'],'personal@example.test')
@@ -78,10 +85,34 @@ class ClaudePlanUsage(unittest.TestCase):
         self.assertEqual(capped,[{'label':'5 hours','minutes':300,'used':1,'limit':1}])
         mixed={'enabled':True,'used':{'amount_minor':1,'currency':'EUR','exponent':2},'limit':{'amount_minor':5,'currency':'USD','exponent':2}}
         self.assertEqual(bridge.claude_usage_windows({'rate_limits_available':True,'rate_limits':{'spend':mixed}}),[])
+        missing={'enabled':True,'used':{'amount_minor':1},'limit':{'amount_minor':5}}
+        self.assertEqual(bridge.claude_usage_windows({'rate_limits_available':True,'rate_limits':{'spend':missing}}),[])
         extra={'is_enabled':True,'used_credits':30,'monthly_limit':120,'utilization':None}
         self.assertEqual(bridge.claude_usage_windows({'rate_limits_available':True,'rate_limits':{'extra_usage':extra}})[0]['used'],.25)
 
-    def test_cli_answers_once_per_minute_without_a_user_turn_then_falls_back(self):
+    def test_weekly_model_and_app_windows_do_not_duplicate_or_override_a_hard_limit(self):
+        windows=bridge.claude_usage_windows({'rate_limits_available':True,'rate_limits':{
+            'seven_day_opus':{'utilization':100,'utilization_precise':99.9},
+            'seven_day_sonnet':{'utilization':1,'utilization_precise':.7},
+            'seven_day_oauth_apps':{'utilization':0},
+            'model_scoped':[{'display_name':' Opus ','utilization':49},{'display_name':'Fable','utilization':27}]}})
+        self.assertEqual([(w['label'],round(w['used'],3)) for w in windows],[
+            ('Weekly · Opus',1),('Weekly · Sonnet',.007),('Weekly · OAuth apps',0),('Weekly · Fable',.27)])
+
+    def test_cached_answer_expires_at_first_reset_and_live_stale_windows_are_omitted(self):
+        identity='a'*64
+        with tempfile.TemporaryDirectory() as d, patch.object(bridge,'claude_control',return_value={'usage':USAGE_REPLY}) as probe:
+            env={'HOME':d}
+            with patch.object(bridge.time,'time',return_value=1796798399):
+                self.assertEqual(bridge.claude_live_quota(env,identity)[0]['label'],'5 hours')
+            with patch.object(bridge.time,'time',return_value=1796798400):
+                self.assertEqual([w['label'] for w in bridge.claude_live_quota(env,identity)],['Weekly','Weekly · Fable','Extra usage'])
+                self.assertEqual(probe.call_count,2)
+                bridge.claude_live_quota(env,'b'*64)
+                self.assertEqual(probe.call_count,3)
+
+    @patch.object(bridge.time,'time',return_value=1796798000)
+    def test_cli_answers_once_per_minute_without_a_user_turn_then_falls_back(self, clock):
         identity='a'*64
         with tempfile.TemporaryDirectory() as d:
             binary=Path(d)/'fixture';binary.write_text(USAGE_FIXTURE);binary.chmod(0o755)
@@ -92,8 +123,8 @@ class ClaudePlanUsage(unittest.TestCase):
                 self.assertEqual(bridge.claude_live_quota(env,identity),first)
                 self.assertEqual((Path(d)/'calls').read_text(),'1')
                 self.assertIsNone(bridge.claude_live_quota(env,'not-an-identity'))
-                with patch.object(bridge.time,'time',return_value=bridge.time.time()+61):
-                    bridge.claude_live_quota(env,identity)
+                clock.return_value+=61
+                bridge.claude_live_quota(env,identity)
                 self.assertEqual((Path(d)/'calls').read_text(),'2')
                 (Path(d)/'quota-live.json').unlink()
                 env['USAGE_REPLY']=json.dumps({'rate_limits_available':False,'rate_limits':None})
@@ -102,6 +133,37 @@ class ClaudePlanUsage(unittest.TestCase):
             binary.write_text('#!/bin/sh\nexit 3\n')
             with patch.dict(bridge.BIN,{'claude-code':str(binary)}):
                 self.assertIsNone(bridge.claude_live_quota(env,identity))
+
+class KimiPlanUsage(unittest.TestCase):
+    def test_plan_fetch_is_on_demand_and_only_reports_known_counts(self):
+        payload={'usage':{'limit':100},'limits':[
+            {'detail':{'limit':100,'used':None}}, {'limit':100,'used':False},
+            {'limit':0,'used':0}, {'limit':100,'used':-1}, {'limit':100,'remaining':101},
+            {'limit':100,'used':30,'reset_hint':'reset'},
+            {'detail':{'limit':'100','used':0}}, {'limit':50,'remaining':'35','reset_hint':'resets in 2h'}]}
+        def parse(data):
+            # Match the pinned parser's missing -> zero default, after filtering.
+            def row(item):
+                d=item.get('detail',item)
+                used=int(d['limit'])-int(d['remaining']) if 'remaining' in d else int(d.get('used') or 0)
+                return SimpleNamespace(label='Limit',used=used,limit=int(d['limit']),reset_hint=d.get('reset_hint'))
+            return row(data['usage']) if data['usage'] else None, [row(r) for r in data['limits']]
+        fetch=AsyncMock(return_value=payload)
+        model=SimpleNamespace(provider='kimi-code',display_name='Kimi')
+        provider=SimpleNamespace(api_key=None,oauth=True)
+        config=SimpleNamespace(models={'one':model,'two':model},providers={'kimi-code':provider})
+        modules={
+            'kimi_cli.config':SimpleNamespace(load_config=lambda:config),
+            'kimi_cli.auth.oauth':SimpleNamespace(OAuthManager=lambda config:SimpleNamespace(resolve_api_key=lambda *_:'fixture')),
+            'kimi_cli.ui.shell.usage':SimpleNamespace(_usage_url=lambda model:'fixture',_fetch_usage=fetch,_parse_usage_payload=parse)}
+        with patch.dict(sys.modules,modules), patch.object(bridge,'emit') as emit:
+            asyncio.run(bridge.kimi_status(False))
+            fetch.assert_not_awaited()
+            asyncio.run(bridge.kimi_status(True))
+            fetch.assert_awaited_once()
+            result=emit.call_args.args[0]
+            self.assertEqual(len(result['data']),2)
+            self.assertEqual([(w['used'],w['limit'],w['reset_hint']) for w in result['windows']],[(0,100,None),(15,50,'resets in 2h')])
 
 class AttachedImages(unittest.TestCase):
     def test_claude_turn_carries_native_image_blocks(self):

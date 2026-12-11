@@ -62,13 +62,20 @@ work and closes its computer viewers. See [account boundaries](PROFILES.md).
   reloads the catalogue on demand. Startup refreshes run in the background, and
   failed refreshes retain the last successful catalogue. Keyless private endpoints
   use **No API key required**.
-- Hover **You → Usage → provider** for that account's usage; provider status loads
-  in the background. OpenRouter and custom providers preview five bots with avatars.
-  Click the provider or **View all** for searchable, sortable history including
-  archived and deleted bots. Recorded tokens, reported charges, estimates and unpriced
-  requests stay distinct. Disconnected providers with history remain available.
-  Claude's account quota links to its
-  usage page because its CLI does not expose an account-wide quota query here.
+- Open **You → Usage** and choose a provider to see your remaining allowance.
+  **Settings → Connections** also shows the meters when you open a provider.
+  Codex, Claude Code, Kimi Code and OpenCode Go show the windows reported by
+  the provider. A full bar means the whole allowance is left. Separate windows
+  can apply to the same request, so check each one. Expand an account to
+  manage it. You can also check [Claude usage](https://claude.ai/settings/usage).
+- Visible meters refresh at the reported reset time or after a minute.
+  A missing reading has no bar. If Claude is unavailable, Kindred may label
+  a recent reading as saved. The **In Kindred** section counts recorded
+  requests only. Activity in other apps can change your plan balance.
+- OpenRouter and custom providers preview five bots. Click the provider or
+  **View all** for searchable, sortable history including archived and deleted
+  bots. Recorded tokens, reported charges, estimates and unpriced requests stay
+  distinct. Disconnected providers with history remain available.
 - Optional local access in the updated Windows app: a persistent `workspace` inside
   the Kindred installation, separate from the version directories. Enable **Settings →
   Computer → Allow local access**, choose **Desktop permissions**, then enable **Local access**

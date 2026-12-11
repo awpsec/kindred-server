@@ -227,6 +227,7 @@ pub fn router(app: Shared) -> Router {
         .route("/connections/decisions", get(decisions_status).post(save_decisions).delete(remove_decisions))
         .route("/opencode/{id}/key", post(crate::opencode::save_key))
         .route("/opencode/{id}/models", get(crate::opencode::models))
+        .route("/opencode/opencode-go/usage", get(crate::opencode::go_usage))
         .route(
             "/provider-cli/{id}/{action}",
             post(crate::cli_providers::action),
