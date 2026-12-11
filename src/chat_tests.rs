@@ -121,12 +121,9 @@ async fn recipient_memory_is_its_own_and_reaches_a_separate_dm() {
         .unwrap();
     let current = app.db.bot(&recipient.id).unwrap();
     let context = crate::runtime::instructions(&app, &current, &app.db.run(&dm).unwrap()).unwrap();
-    assert_eq!(current.memory, saved);
+    assert!(crate::memory_notes::text(&app.db, &recipient.id).ends_with(saved));
     assert!(context.contains(saved));
-    assert_eq!(
-        app.db.bot(&sender.id).unwrap().memory,
-        "I coordinate the team."
-    );
+    assert_eq!(crate::memory_notes::text(&app.db, &sender.id), "I coordinate the team.");
     assert!(!context.contains("Tell the teammate their role"));
 }
 #[test]
@@ -330,7 +327,7 @@ fn pinning_is_durable_and_does_not_overwrite_memory_or_active_chat_state() {
         db.pin_bot(&bot_id, true).unwrap();
         db.pin_chat(&chat_id, true).unwrap();
         assert!(db.bot(&bot_id).unwrap().profile.pinned);
-        assert_eq!(db.bot(&bot_id).unwrap().memory, "Keep this lasting fact");
+        assert_eq!(crate::memory_notes::text(&db, &bot_id), "Keep this lasting fact");
     }
     {
         let db = Db::open(path.to_str().unwrap()).unwrap();

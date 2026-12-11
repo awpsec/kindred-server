@@ -45,7 +45,7 @@ async fn a_duplicate_tool_event_cannot_repeat_a_memory_write() {
     let (_,result)=execute(app.clone(),bot.clone(),run.clone(),ticket.id.clone(),tool).await;
     assert_ne!(result["failed"],true,"{result}");
     assert!(accept_tool(&app.db,&ticket.id,"response-one",&item).unwrap().is_none());
-    let memory=app.db.bot(&bot.id).unwrap().memory;
+    let memory=crate::memory_notes::text(&app.db,&bot.id);
     assert_eq!(memory.matches("north entrance").count(),1);
     assert!(accept_tool(&app.db,&ticket.id,"response-one",&function("remember-once","remember",json!({"text":"Changed action","mode":"replace"}))).is_err());
     assert!(app.db.chat_messages(&ticket.chat).unwrap().is_empty());
@@ -459,5 +459,5 @@ async fn deferred_tools_cannot_bypass_private_call_rules() {
     let (_,result)=execute(app.clone(),bot.clone(),run.clone(),ticket.id.clone(),tool).await;
     assert_ne!(result["failed"],true);
     assert!(accept_tool(&app.db,&ticket.id,"response",&item).unwrap().is_none());
-    assert_eq!(app.db.bot(&bot.id).unwrap().memory.matches("A preference from this call").count(),1);
+    assert_eq!(crate::memory_notes::text(&app.db,&bot.id).matches("A preference from this call").count(),1);
 }

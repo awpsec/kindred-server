@@ -100,10 +100,13 @@ fn text_editors_preserve_new_memory_and_reject_conflicting_saves() {
         .unwrap();
     b.name = "Renamed".into();
     app.db.save_bot_preferences(&b, true).unwrap();
-    assert_eq!(app.db.bot(&b.id).unwrap().memory, "Fresh model memory");
+    assert_eq!(crate::memory_notes::text(&app.db, &b.id), "Fresh model memory");
+    // Saved text becomes notes, so the editor always starts empty; a stale
+    // expected value is still rejected.
+    assert_eq!(app.db.bot(&b.id).unwrap().memory, "");
     assert!(
         app.db
-            .save_bot_text(&b.id, "memory", "Stale editor", Some(""))
+            .save_bot_text(&b.id, "memory", "Stale editor", Some("Fresh model memory"))
             .is_err()
     );
     app.db
@@ -114,7 +117,7 @@ fn text_editors_preserve_new_memory_and_reject_conflicting_saves() {
             Some("Use the tools."),
         )
         .unwrap();
-    assert_eq!(app.db.bot(&b.id).unwrap().memory, "Fresh model memory");
+    assert_eq!(crate::memory_notes::text(&app.db, &b.id), "Fresh model memory");
     assert!(
         app.db
             .save_bot_text(&b.id, "memory", "🦀".repeat(crate::db::BOT_MEMORY_MAX_BYTES / 4 + 1).as_str(), None)

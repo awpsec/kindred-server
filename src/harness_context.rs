@@ -84,12 +84,14 @@ fn policy(db: &Db, run: &Run) -> Result<Value> {
     let work_rules = c.prepare("SELECT rule_key,revision,source_chat,source_seq,source_hash,scope,enabled,body FROM standing_work_rules WHERE bot_id=? ORDER BY rule_key")?
         .query_map([&run.bot_id], |r| Ok(json!([r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?,digest(&r.get::<_,String>(7)?)])))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Clears and reconstructions bump the revision; notes alone do not.
+    let memory_revision: i64 = c.query_row("SELECT COALESCE((SELECT revision FROM memory_versions WHERE bot_id=?),0)", [&run.bot_id], |r| r.get(0))?;
     let memory_invalid: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM continuity_memory_guard WHERE bot_id=? AND invalidated=1)", [&run.bot_id], |r| r.get(0))?;
     Ok(json!({"scopes":scopes,"name":bot.name,"role":bot.instructions,"profile":bot.profile,
         "approval":bot.approval_mode,"auto_approve":bot.auto_approve,"general_approval":general["approval_mode"],
         "local_access":general["local_access"],"identity":general["identity"],
         "grants":grants,"actions":actions,"accounts":accounts,"devices":devices,"memory_invalid":memory_invalid,
-        "memory_digest":digest(&bot.memory),"work_rules":work_rules}))
+        "memory_digest":digest(&format!("{memory_revision}\n{}",bot.memory)),"work_rules":work_rules}))
 }
 
 pub struct Prepared {

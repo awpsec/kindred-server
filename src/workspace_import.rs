@@ -745,10 +745,10 @@ fn conflicts(c: &Connection, v: &Value, draft: &Value) -> Result<Vec<String>> {
     let mut replacing = BTreeSet::new();
     if let Some(target) = v["target_id"].as_str().filter(|s| !s.is_empty()) {
         let bot = c.query_row("SELECT * FROM bots WHERE id=?", [target], |r| db::bot_row(&c, r))?;
-        if bot.instructions != v["baseline"]["instructions"].as_str().unwrap_or("")
-            || bot.memory != v["baseline"]["memory"].as_str().unwrap_or("")
-        {
-            issues.push("Bot instructions or memory changed during preparation. Prepare a new sync to merge those edits.".into());
+        // Memory is append-only notes, so a sync can add to it but never
+        // overwrite an edit made meanwhile; only instructions can conflict.
+        if bot.instructions != v["baseline"]["instructions"].as_str().unwrap_or("") {
+            issues.push("Bot instructions changed during preparation. Prepare a new sync to merge those edits.".into());
         }
         if origin_c(c, target)? != v["previous"] {
             issues.push("Workspace origin changed during preparation. Prepare a new sync.".into());

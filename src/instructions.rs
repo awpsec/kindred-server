@@ -310,6 +310,7 @@ pub fn build(
     } else {
         Value::Null
     };
+    crate::memory_maintenance::absorb_bot(&app.db, &bot.id)?;
     let mut packet = json!({
         "continuity":crate::continuity::bounded_context(&app.db,run,if full {16000}else{4000})?,
         "provider_retry":retry_context,
@@ -320,7 +321,7 @@ pub fn build(
         "schema_version":1,"guide_version":VERSION,"guide_tier":if full_guide{"full"}else{"core_with_reference_tool"},
         "generated_at_unix_utc":db::now(),"timezone":crate::timezone::context(&app.db, db::now())?,
         "bot":{"id":bot.id,"name":bot.name,"role_label":bot.profile.label,"role_description":bot.profile.description,
-            "role_instructions":bot.instructions,"durable_memory":crate::continuity::store::memory(&app.db,run,&bot.memory)?,
+            "role_instructions":bot.instructions,
             "memory_maintenance":crate::memory_maintenance::context(&app.db,run)?,
             "recalled_memory":crate::memory_maintenance::recall(&app.db,run)?,
             "configured_provider":bot.provider,"configured_model_selector":bot.model,"configured_reasoning_effort":bot.reasoning_effort},
@@ -344,7 +345,10 @@ pub fn build(
         "available_conversations":memberships,"recent_shared_conversations":shared,
         "context_limits":"Context is destination-scoped. Private memory and other conversations are withheld in shared destinations. Other bots' memories and private DMs are excluded. chats_list and chat_read retrieve membership-scoped history, including the bot's own prior posts. Empty groups are real conversations. Excerpts may be shortened; omitted history is not proof of absence. Preserve attribution and audience privacy."
     });
-    let notes = crate::memory_notes::context(&app.db, run)?;
+    // Notes are the whole memory: their view and archive recall share one
+    // fixed budget, so memory never costs more than VIEW_TOKENS.
+    let recalled = crate::continuity::store::estimated_tokens(&packet["bot"]["recalled_memory"].to_string());
+    let notes = crate::memory_notes::context(&app.db, run, crate::memory_notes::VIEW_TOKENS.saturating_sub(recalled))?;
     if !notes.is_null() { packet["bot"]["memory_notes"] = notes; }
     if bot.profile.initiative { packet["bot"]["initiative_enabled"] = json!(true); }
     if !initiative.is_null() { packet["initiative"] = initiative.clone(); }
@@ -455,13 +459,14 @@ mod tests {
         }
         let p = packet(&compact);
         assert_eq!(p["guide_tier"], "core_with_reference_tool");
-        assert_eq!(p["bot"]["durable_memory"], b.memory);
-        assert!(p["bot"].get("memory_notes").is_none());
+        // Core text became notes; there is no separate core memory field.
+        assert!(p["bot"].get("durable_memory").is_none());
+        assert_eq!(p["bot"]["memory_notes"]["items"][0].as_str().unwrap().split_once(' ').unwrap().1.split_once(' ').unwrap().1, b.memory);
         // Memory notes reach the owner DM prompt, newest first, in every tier.
         crate::memory_maintenance::remember(&app.db, &run, &json!({"scope":"archive","text":"Invoices go out on Fridays.\nThe Pioneer contact is Dana."})).unwrap();
         for window in [None, Some(32768)] {
             let notes = &packet(&build(&app, &b, &run, &tools, window).unwrap())["bot"]["memory_notes"];
-            assert_eq!(notes["total"], 2);
+            assert_eq!(notes["total"], 3);
             assert!(notes["items"][0].as_str().unwrap().ends_with("The Pioneer contact is Dana."));
         }
         assert_eq!(p["bot"]["role_instructions"], b.instructions);

@@ -797,9 +797,9 @@ mod tests {
             { let c=db.0.lock().unwrap();work::receipt(&c,&id,&run.chat_id).unwrap(); }
             finish(&db,&id,true).unwrap();
             finish(&db,&id,true).unwrap();
-            assert_eq!(crate::continuity::store::memory(&db,&run,"Work on my bot VM by default.").unwrap(),json!("Work on my bot VM by default."));
             assert!(crate::continuity::store::session_valid(&db.0.lock().unwrap(),&run.id).unwrap());
-            assert_eq!(crate::memory_maintenance::context(&db,&run).unwrap()["due"],false);
+            assert!(crate::memory_maintenance::context(&db,&run).unwrap().is_null());
+            assert!(crate::memory_notes::context(&db,&run,16_000).unwrap().to_string().contains("Work on my bot VM by default."));
         }
     }
 
@@ -1300,7 +1300,7 @@ mod tests {
         let reply:Value=serde_json::from_str(reply.to_text().unwrap()).unwrap();
         assert_eq!(reply["data"],"AgADAA==");
         assert!(app.db.chat_messages(&ticket.chat).unwrap().is_empty());
-        assert_eq!(app.db.bot(&bot.id).unwrap().memory.matches("north entrance").count(),1);
+        assert_eq!(crate::memory_notes::text(&app.db,&bot.id).matches("north entrance").count(),1);
         assert!(save_settings(State(app.clone()),Json(Preferences{enabled:true,voice:"cedar".into(),pace:SpeakingPace::Faster})).await.is_ok());
         let options=tokio::time::timeout(Duration::from_secs(5),client.next()).await.unwrap().unwrap().unwrap();
         let options:Value=serde_json::from_str(options.to_text().unwrap()).unwrap();

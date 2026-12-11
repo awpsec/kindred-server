@@ -227,6 +227,7 @@ pub fn start_session(db: &Db, run: &Run, provider: &str, model: &str) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
 pub fn memory(db: &Db, run: &Run, value: &str) -> Result<Value> {
     let invalid: bool = db.0.lock().unwrap().query_row(
         "SELECT EXISTS(SELECT 1 FROM continuity_memory_guard WHERE bot_id=? AND invalidated=1)",
@@ -596,15 +597,6 @@ pub fn budget_packet(
             packet["initiative"]["due_follow_ups"]["instructions"] = json!("Use obligations_read pages for current sources, descriptions, stop conditions and timing. Not permission.");
         }
     }
-    if let Some(memory) = packet["bot"]["durable_memory"]
-        .as_str()
-        .filter(|s| s.len() > 8000 && fixed + estimated_tokens(&packet.to_string()) > ceiling)
-    {
-        let short = crate::runtime::bounded(memory, 8000).to_owned();
-        packet["bot"]["durable_memory"] = json!(short);
-        packet["bot"]["memory_shortened"] = json!(true);
-        packet["bot"]["memory_read_next_offset"] = json!(short.len());
-    }
     // Remove optional evidence first. Current user input is supplied separately
     // and never truncated. Explicit role instructions and current decisions stay.
     for path in [
@@ -628,22 +620,13 @@ pub fn budget_packet(
         "/bot/recalled_memory/relevant",
         // Oldest memory notes go first; the view is stored newest first.
         "/bot/memory_notes/items",
-        "/bot/durable_memory",
         // Recent corrections and completion records outrank recalled history.
-        // Role instructions and the compact memory prefix are never trimmed.
+        // Role instructions are never trimmed.
         "/continuity/recent_task_journal",
         "/conversation/recent_messages/items",
     ] {
         if fixed + estimated_tokens(&packet.to_string()) <= ceiling.saturating_sub(256) {
             break;
-        }
-        if path == "/bot/durable_memory"
-            && packet
-                .pointer(path)
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.len() <= 8000)
-        {
-            continue;
         }
         if let Some(value) = packet.pointer_mut(path) {
             match value {
@@ -679,10 +662,6 @@ pub fn budget_packet(
             omitted.push(path.to_owned());
         }
     }
-    if omitted.iter().any(|path| path == "/bot/durable_memory") {
-        packet["bot"]["memory_shortened"] = json!(true);
-        packet["bot"]["memory_read_next_offset"] = json!(0);
-    }
     if omitted.iter().any(|path| path == "/continuity/obligations/items") {
         // The cursor must follow the retained page, not the original larger
         // selection; otherwise readback would skip the omitted commitments.
@@ -699,26 +678,6 @@ pub fn budget_packet(
             if environment.remove("available_tool_names").is_some() {
                 omitted.push("/environment/available_tool_names".into());
             }
-        }
-    }
-    // Under memory pressure a small-context model must still be able to start
-    // maintenance. Keep the readback/checkpoint metadata, not duplicate prose;
-    // the prepared snapshot is paged and cannot be committed before a full read.
-    if packet["bot"]["memory_maintenance"]["due"] == true
-        && fixed + estimated_tokens(&packet.to_string()) > ceiling.saturating_sub(256)
-    {
-        let maintenance = &mut packet["bot"]["memory_maintenance"];
-        *maintenance = json!({"due":true,"pending_count":maintenance["pending_count"],
-            "pending_shortened":maintenance["pending_count"].as_u64().unwrap_or(0)>0,
-            "read_pending_offset":maintenance["read_pending_offset"]});
-        omitted.push("/bot/memory_maintenance/pending_additions".into());
-        while fixed + estimated_tokens(&packet.to_string()) > ceiling.saturating_sub(256) {
-            let Some(memory) = packet["bot"]["durable_memory"].as_str().filter(|s| !s.is_empty()) else { break; };
-            let next = crate::runtime::bounded(memory, memory.len() / 2).to_owned();
-            let offset = next.len();
-            packet["bot"]["durable_memory"] = json!(next);
-            packet["bot"]["memory_shortened"] = json!(true);
-            packet["bot"]["memory_read_next_offset"] = json!(offset);
         }
     }
     if fixed + estimated_tokens(&packet.to_string()) > ceiling.saturating_sub(256) {

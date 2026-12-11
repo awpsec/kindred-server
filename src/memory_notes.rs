@@ -19,6 +19,8 @@ pub const VIEW_TOKENS: usize = 16_000;
 /// Ranges up to this many notes are summarized from the raw notes.
 const RAW_MAX: i64 = 16;
 const SEARCH_LIMIT: i64 = 20;
+/// Summaries requested per round.
+const BATCH: usize = 4;
 /// Placeholder kept in the log when the owner deletes a note, so positions hold.
 const REMOVED: &str = "[removed by owner]";
 
@@ -27,11 +29,68 @@ pub fn migrate(c: &Connection) -> Result<()> {
         idx INTEGER NOT NULL,created INTEGER NOT NULL,body TEXT NOT NULL,source_run TEXT NOT NULL DEFAULT '',PRIMARY KEY(bot_id,idx));
       CREATE TABLE IF NOT EXISTS memory_note_tree(bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
         lo INTEGER NOT NULL,hi INTEGER NOT NULL,body TEXT NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(bot_id,lo,hi));
-      CREATE TRIGGER IF NOT EXISTS memory_notes_cleared AFTER UPDATE OF memory ON bots WHEN old.memory<>new.memory AND trim(new.memory)='' BEGIN
+      CREATE TABLE IF NOT EXISTS memory_note_quarantine(bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,through INTEGER NOT NULL);
+      DROP TRIGGER IF EXISTS memory_notes_cleared;
+      CREATE TRIGGER memory_notes_cleared AFTER UPDATE OF memory ON bots WHEN old.memory<>new.memory AND trim(new.memory)=''
+        AND NOT EXISTS(SELECT 1 FROM memory_absorbing WHERE bot_id=new.id) BEGIN
         DELETE FROM memory_note_tree WHERE bot_id=new.id;
         DELETE FROM memory_notes WHERE bot_id=new.id;
+        DELETE FROM memory_note_quarantine WHERE bot_id=new.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_notes_guard_insert AFTER INSERT ON continuity_memory_guard WHEN new.invalidated=1 BEGIN
+        INSERT INTO memory_note_quarantine SELECT new.bot_id,COALESCE(max(idx),-1) FROM memory_notes WHERE bot_id=new.bot_id
+          ON CONFLICT(bot_id) DO UPDATE SET through=excluded.through;
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_notes_guard_update AFTER UPDATE OF invalidated ON continuity_memory_guard WHEN new.invalidated=1 BEGIN
+        INSERT INTO memory_note_quarantine SELECT new.bot_id,COALESCE(max(idx),-1) FROM memory_notes WHERE bot_id=new.bot_id
+          ON CONFLICT(bot_id) DO UPDATE SET through=excluded.through;
       END;")?;
     Ok(())
+}
+
+/// Everything the owner's explicit clear withdraws from notes.
+pub fn clear(c: &Connection, bot: &str) -> Result<()> {
+    c.execute("DELETE FROM memory_note_tree WHERE bot_id=?", [bot])?;
+    c.execute("DELETE FROM memory_notes WHERE bot_id=?", [bot])?;
+    c.execute("DELETE FROM memory_note_quarantine WHERE bot_id=?", [bot])?;
+    Ok(())
+}
+
+/// Reconstruction after a source invalidation: notes that existed when the
+/// sources changed are withdrawn (positions kept); later notes stay.
+pub fn withdraw_quarantined(c: &Connection, bot: &str) -> Result<()> {
+    if let Some(through) = c.query_row("SELECT through FROM memory_note_quarantine WHERE bot_id=?", [bot], |r| r.get::<_, i64>(0)).optional()? {
+        c.execute("UPDATE memory_notes SET body=? WHERE bot_id=? AND idx<=?", params![REMOVED, bot, through])?;
+        c.execute("DELETE FROM memory_note_tree WHERE bot_id=? AND lo<=?", params![bot, through])?;
+        c.execute("DELETE FROM memory_note_quarantine WHERE bot_id=?", [bot])?;
+    }
+    Ok(())
+}
+
+/// Turn a free-form memory document (the old core memory) into note lines.
+/// Headings are not notes; they prefix the lines under them for context.
+pub fn document_lines(text: &str) -> String {
+    let (mut heading, mut soft) = (String::new(), String::new());
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() { soft.clear(); continue; }
+        let plain = l.trim_matches('*').trim();
+        if l.starts_with('#') {
+            heading = l.trim_start_matches('#').trim().trim_matches('*').trim().trim_end_matches(':').to_owned();
+            soft.clear();
+            continue;
+        }
+        if l.len() <= 60 && (l.ends_with(':') || (l.starts_with("**") && l.ends_with("**") && !plain.is_empty())) {
+            soft = plain.trim_end_matches(':').trim().to_owned();
+            continue;
+        }
+        let body = l.trim_start_matches(['-', '*', '•']).trim();
+        if body.is_empty() { continue; }
+        let context = if soft.is_empty() { &heading } else { &soft };
+        out.push(if context.is_empty() { body.to_owned() } else { format!("{context}: {body}") });
+    }
+    out.join("\n")
 }
 
 fn total(c: &Connection, bot: &str) -> Result<i64> {
@@ -66,7 +125,16 @@ pub fn split(text: &str) -> Vec<String> {
 pub fn save(c: &Connection, bot: &str, run: &str, text: &str) -> Result<Vec<i64>> {
     let notes = split(text);
     ensure!(!notes.is_empty(), "Memory addition must not be empty");
-    ensure!(notes.len() <= 64, "Save at most 64 notes at once; keep each to one lasting fact");
+    ensure!(notes.len() <= 256, "Save at most 256 notes at once; keep each to one lasting fact");
+    append(c, bot, run, notes)
+}
+
+/// Append already split notes without a count limit (one-time conversions).
+pub fn save_all(c: &Connection, bot: &str, run: &str, text: &str) -> Result<Vec<i64>> {
+    append(c, bot, run, split(text))
+}
+
+fn append(c: &Connection, bot: &str, run: &str, notes: Vec<String>) -> Result<Vec<i64>> {
     let mut next = total(c, bot)?;
     let mut ids = Vec::new();
     for note in notes {
@@ -165,11 +233,17 @@ fn sources(c: &Connection, bot: &str, lo: i64, hi: i64) -> Result<Option<Vec<Str
     Ok(Some(out))
 }
 
+/// Up to BATCH due summaries whose sources exist now, written in one call.
 fn compression(c: &Connection, bot: &str, t: i64) -> Result<Value> {
     let todo = due(c, bot, t)?;
-    let Some(&(lo, hi)) = todo.first() else { return Ok(Value::Null) };
-    Ok(json!({"node":label(lo,hi),"remaining":todo.len()-1,"from":sources(c,bot,lo,hi)?.unwrap_or_default(),
-        "instructions":format!("Summarize these into one line of at most {NOTE_BYTES} bytes: keep what has lasting effect, invent nothing. Save with memory_compact(node,text) before your next action.")}))
+    let mut items = Vec::new();
+    for &(lo, hi) in &todo {
+        if items.len() >= BATCH { break; }
+        if let Some(from) = sources(c, bot, lo, hi)? { items.push(json!({"node":label(lo,hi),"from":from})); }
+    }
+    if items.is_empty() { return Ok(Value::Null); }
+    Ok(json!({"summaries":items,"remaining":todo.len()-items.len(),
+        "instructions":format!("Your notes no longer fit. Summarize each node's lines into one line of at most {NOTE_BYTES} bytes. Keep standing rules, preferences, prohibitions, responsibilities, people and anything with lasting effect; invent nothing. Save all of them in one memory_compact(summaries:[{{node,text}}]) before other work.")}))
 }
 
 /// Render one range, descending into its halves while its summary is missing.
@@ -181,24 +255,30 @@ fn render(c: &Connection, bot: &str, lo: i64, hi: i64, out: &mut Vec<String>) ->
     render(c, bot, mid, hi, out)
 }
 
-/// The immediate memory view: newest first, at most VIEW_TOKENS.
-pub fn view(c: &Connection, bot: &str) -> Result<Value> {
+fn cost(line: &str) -> usize { crate::continuity::store::estimated_tokens(line) + 2 }
+fn fit(lines: &[String], budget: usize) -> Vec<String> {
+    let mut used = 0;
+    lines.iter().take_while(|l| { used += cost(l); used <= budget }).cloned().collect()
+}
+
+/// The immediate memory view: newest first, within `budget` estimated tokens.
+/// Summaries are requested only once the notes no longer fit, and the request
+/// itself is paid for out of the same budget.
+pub fn view(c: &Connection, bot: &str, budget: usize) -> Result<Value> {
     let t = total(c, bot)?;
     if t == 0 { return Ok(Value::Null); }
     let mut lines = Vec::new();
     for (lo, hi) in cover(t, VIEW_LINES) { render(c, bot, lo, hi, &mut lines)?; }
     lines.reverse();
-    let mut used = 0;
-    let mut kept = Vec::new();
-    for l in lines.iter() {
-        let cost = crate::continuity::store::estimated_tokens(l) + 2;
-        if used + cost > VIEW_TOKENS { break; }
-        used += cost;
-        kept.push(l.clone());
+    let mut kept = fit(&lines, budget);
+    let mut compress = Value::Null;
+    if kept.len() < lines.len() {
+        compress = compression(c, bot, t)?;
+        kept = fit(&lines, budget.saturating_sub(crate::continuity::store::estimated_tokens(&compress.to_string())));
     }
     let omitted = lines.len() - kept.len();
-    let mut out = json!({"total":t,"items":kept,"compress":compression(c,bot,t)?,
-        "instructions":"Your notes, newest first. #a-b lines summarize older ranges: memory_search(#a-b) opens one; other queries find notes word for word. Save new lasting facts with remember(scope=archive). When compress is set, do it first."});
+    let mut out = json!({"total":t,"items":kept,"compress":compress,
+        "instructions":"Your memory, newest first. #a-b lines summarize older notes: memory_search(#a-b) opens one; other queries find notes word for word. Save lasting facts with remember. When compress is set, do it first."});
     if omitted > 0 { out["older_omitted"] = json!(omitted); }
     Ok(out)
 }
@@ -208,16 +288,16 @@ fn private_view(c: &Connection, run: &Run) -> Result<()> {
 }
 
 /// Owner-DM context entry. Shared rooms and quarantined memory get nothing.
-pub fn context(db: &Db, run: &Run) -> Result<Value> {
+pub fn context(db: &Db, run: &Run, budget: usize) -> Result<Value> {
     let c = db.0.lock().unwrap();
     if private_view(&c, run).is_err() { return Ok(Value::Null); }
-    view(&c, &run.bot_id)
+    view(&c, &run.bot_id, budget)
 }
 
-/// The next due summary after a save, shown only where notes may be read.
+/// Due summaries after a save, only when the view no longer fits.
 pub fn next(c: &Connection, run: &Run) -> Result<Value> {
     if private_view(c, run).is_err() { return Ok(Value::Null); }
-    compression(c, &run.bot_id, total(c, &run.bot_id)?)
+    Ok(view(c, &run.bot_id, VIEW_TOKENS)?.get("compress").cloned().unwrap_or(Value::Null))
 }
 
 fn node(s: &str) -> Result<(i64, i64)> {
@@ -231,22 +311,32 @@ fn node(s: &str) -> Result<(i64, i64)> {
 
 /// Write (or rewrite) one summary. A rewrite drops every summary built on it;
 /// they come due again. The notes themselves never change.
+/// Accepts `summaries:[{node,text}]` (written in order, all or nothing) or a
+/// single `node`/`text`.
 pub fn compress(db: &Db, run: &Run, args: &Value) -> Result<Value> {
-    let (lo, hi) = node(args["node"].as_str().unwrap_or(""))?;
-    let text = args["text"].as_str().map(str::trim).unwrap_or("");
-    ensure!(!text.is_empty() && !text.contains(['\n', '\r']), "A summary is one non-empty line");
-    ensure!(text.len() <= NOTE_BYTES, "Too long: {} bytes, limit {NOTE_BYTES}. Compress it further", text.len());
+    let batch = match args.get("summaries").filter(|v| !v.is_null()) {
+        Some(list) => list.as_array().filter(|l| !l.is_empty() && l.len() <= 32).ok_or_else(|| anyhow!("summaries must list 1 to 32 {{node,text}} items"))?.clone(),
+        None => vec![json!({"node":args["node"],"text":args["text"]})],
+    };
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction()?;
     private_view(&tx, run)?;
     let t = total(&tx, &run.bot_id)?;
-    ensure!(hi <= t, "Range {} is beyond your {t} notes", label(lo, hi));
-    ensure!(sources(&tx, &run.bot_id, lo, hi)?.is_some(), "Summarize both halves of {} first", label(lo, hi));
-    tx.execute("DELETE FROM memory_note_tree WHERE bot_id=? AND lo<=? AND hi>=?", params![run.bot_id, lo, hi])?;
-    tx.execute("INSERT INTO memory_note_tree VALUES(?,?,?,?,?)", params![run.bot_id, lo, hi, text, db::now()])?;
-    let next = compression(&tx, &run.bot_id, t)?;
+    let mut saved = Vec::new();
+    for item in &batch {
+        let (lo, hi) = node(item["node"].as_str().unwrap_or(""))?;
+        let text = item["text"].as_str().map(str::trim).unwrap_or("");
+        ensure!(!text.is_empty() && !text.contains(['\n', '\r']), "The summary for {} must be one non-empty line", label(lo, hi));
+        ensure!(text.len() <= NOTE_BYTES, "Summary for {} is {} bytes, limit {NOTE_BYTES}. Compress it further", label(lo, hi), text.len());
+        ensure!(hi <= t, "Range {} is beyond your {t} notes", label(lo, hi));
+        ensure!(sources(&tx, &run.bot_id, lo, hi)?.is_some(), "Summarize both halves of {} first", label(lo, hi));
+        tx.execute("DELETE FROM memory_note_tree WHERE bot_id=? AND lo<=? AND hi>=?", params![run.bot_id, lo, hi])?;
+        tx.execute("INSERT INTO memory_note_tree VALUES(?,?,?,?,?)", params![run.bot_id, lo, hi, text, db::now()])?;
+        saved.push(label(lo, hi));
+    }
+    let next = view(&tx, &run.bot_id, VIEW_TOKENS)?["compress"].clone();
     tx.commit()?;
-    Ok(json!({"saved":true,"node":label(lo,hi),"compress":next}))
+    Ok(json!({"saved":true,"nodes":saved,"compress":next}))
 }
 
 /// Open a range into its two halves, down to the raw notes.
@@ -318,6 +408,15 @@ pub fn owner_remove(c: &Connection, bot: &str, idx: i64) -> Result<()> {
     Ok(())
 }
 
+/// Every remembered line for a bot, oldest first (tests).
+#[cfg(test)]
+pub fn text(db: &Db, bot: &str) -> String {
+    let c = db.0.lock().unwrap();
+    let lines: Vec<String> = c.prepare("SELECT body FROM memory_notes WHERE bot_id=? AND body<>? ORDER BY idx").unwrap()
+        .query_map(params![bot, REMOVED], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,40 +458,55 @@ mod tests {
     }
 
     #[test]
-    fn view_stays_within_sixteen_thousand_tokens_and_asks_for_summaries_only_when_needed() {
+    fn view_stays_within_its_budget_and_asks_for_batched_summaries_only_when_notes_no_longer_fit() {
         let (db, run) = fixture();
         add(&db, &run, 150);
-        let v = context(&db, &run).unwrap();
+        let v = context(&db, &run, VIEW_TOKENS).unwrap();
         assert_eq!(v["items"].as_array().unwrap().len(), 150);
         assert!(v["compress"].is_null());
         assert!(v["items"][0].as_str().unwrap().contains("Fact number 149"));
         // Repeats are not saved twice.
         assert!(save(&db.0.lock().unwrap(), &run.bot_id, &run.id, "Fact number 3 about the Pioneer account.").unwrap().is_empty());
+        // 400 more long notes no longer fit: still no summaries needed under a
+        // larger budget, but the 16k view asks for a batch and pays for it.
         let long = "Detail ".repeat(38);
         { let c = db.0.lock().unwrap(); for i in 0..400 { save(&c, &run.bot_id, &run.id, &format!("{i} {long}")).unwrap(); } }
-        let v = context(&db, &run).unwrap();
-        let shown: usize = v["items"].as_array().unwrap().iter().map(|l| crate::continuity::store::estimated_tokens(l.as_str().unwrap()) + 2).sum();
+        assert!(context(&db, &run, 1_000_000).unwrap()["compress"].is_null());
+        let v = context(&db, &run, VIEW_TOKENS).unwrap();
+        let shown: usize = v["items"].as_array().unwrap().iter().map(|l| cost(l.as_str().unwrap())).sum::<usize>()
+            + crate::continuity::store::estimated_tokens(&v["compress"].to_string());
         assert!(shown <= VIEW_TOKENS, "{shown}");
         assert!(v["older_omitted"].as_u64().unwrap() > 0);
-        let due = &v["compress"];
-        let (lo, hi) = node(due["node"].as_str().unwrap()).unwrap();
+        let batch = v["compress"]["summaries"].as_array().unwrap();
+        assert_eq!(batch.len(), BATCH);
+        let (lo, hi) = node(batch[0]["node"].as_str().unwrap()).unwrap();
         assert_eq!(hi - lo, 2);
-        assert_eq!(due["from"].as_array().unwrap().len(), 2);
-        // Summaries replace raw lines; the cover never repeats a note.
-        let mut steps = 0;
-        let mut next = due.clone();
-        while let Some(n) = next["node"].as_str() {
-            next = compress(&db, &run, &json!({"node":n,"text":format!("Summary of {n}")})).unwrap()["compress"].clone();
-            steps += 1;
-            assert!(steps < 600);
+        assert_eq!(batch[0]["from"].as_array().unwrap().len(), 2);
+        // Batches are written until everything fits; the cover never repeats a note.
+        let (mut rounds, mut next) = (0, v["compress"].clone());
+        while let Some(items) = next["summaries"].as_array() {
+            let summaries: Vec<Value> = items.iter().map(|i| json!({"node":i["node"],"text":format!("Summary of {}", i["node"].as_str().unwrap())})).collect();
+            next = compress(&db, &run, &json!({"summaries":summaries})).unwrap()["compress"].clone();
+            rounds += 1;
+            assert!(rounds < 200);
         }
-        let v = context(&db, &run).unwrap();
+        let v = context(&db, &run, VIEW_TOKENS).unwrap();
         assert!(v["compress"].is_null());
         assert!(v.get("older_omitted").is_none());
         let items = v["items"].as_array().unwrap();
-        assert!(items.len() <= VIEW_LINES);
-        assert!(items.last().unwrap().as_str().unwrap().starts_with("#0-"));
+        assert!(items.iter().any(|l| l.as_str().unwrap().contains("Summary of")));
         assert!(items[0].as_str().unwrap().contains("399 Detail"));
+        // A smaller budget (when archive recall takes its share) still holds.
+        let v = context(&db, &run, 4_000).unwrap();
+        let shown: usize = v["items"].as_array().unwrap().iter().map(|l| cost(l.as_str().unwrap())).sum::<usize>()
+            + crate::continuity::store::estimated_tokens(&v["compress"].to_string());
+        assert!(shown <= 4_000, "{shown}");
+    }
+
+    #[test]
+    fn documents_become_notes_with_their_headings() {
+        assert_eq!(document_lines("## Rules:\n- One\n* Two\n\nPeople:\n- Ann\n\nLoose line\n**Bold head**\nUnder bold\n\n#\nNo heading"),
+            "Rules: One\nRules: Two\nPeople: Ann\nRules: Loose line\nBold head: Under bold\nNo heading");
     }
 
     #[test]
@@ -400,6 +514,8 @@ mod tests {
         let (db, run) = fixture();
         add(&db, &run, 64);
         assert!(compress(&db, &run, &json!({"node":"1-2","text":"x"})).is_err());
+        assert!(compress(&db, &run, &json!({"summaries":[{"node":"0-1","text":"ok"},{"node":"1-2","text":"bad"}]})).is_err());
+        assert!(summary(&db.0.lock().unwrap(), &run.bot_id, 0, 2).unwrap().is_none(), "all or nothing");
         assert!(compress(&db, &run, &json!({"node":"0-31","text":"x"})).is_err(), "halves first");
         assert!(compress(&db, &run, &json!({"node":"0-127","text":"x"})).is_err());
         assert!(compress(&db, &run, &json!({"node":"0-1","text":"two\nlines"})).is_err());
@@ -429,7 +545,7 @@ mod tests {
         assert!(search(&c, &shared, "pioneer", 0).is_err());
         assert!(next(&c, &shared).unwrap().is_null());
         drop(c);
-        assert!(context(&db, &shared).unwrap().is_null());
+        assert!(context(&db, &shared, VIEW_TOKENS).unwrap().is_null());
         // Owner removal keeps positions and drops covering summaries.
         db.0.lock().unwrap().execute("UPDATE runs SET chat_id=? WHERE id=?", params![run.chat_id, run.id]).unwrap();
         compress(&db, &run, &json!({"node":"0-1","text":"Pair"})).unwrap();
@@ -441,9 +557,8 @@ mod tests {
         assert_eq!(owner_count(&c, &run.bot_id, "").unwrap(), 29);
         c.execute("INSERT INTO continuity_memory_guard VALUES(?,1)", [&run.bot_id]).unwrap();
         drop(c);
-        assert!(context(&db, &run).unwrap().is_null());
+        assert!(context(&db, &run, VIEW_TOKENS).unwrap().is_null());
         db.0.lock().unwrap().execute("DELETE FROM continuity_memory_guard", []).unwrap();
-        db.save_bot_text(&run.bot_id, "memory", "Core", None).unwrap();
         db.save_bot_text(&run.bot_id, "memory", "", None).unwrap();
         assert_eq!(total(&db.0.lock().unwrap(), &run.bot_id).unwrap(), 0);
     }

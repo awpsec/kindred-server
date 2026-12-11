@@ -185,7 +185,7 @@ fn create_is_atomic_idempotent_preserves_support_files_and_remembers_origin() {
     let result = apply(&app.db, &id, &json!({"revision":v["revision"]})).unwrap();
     let bot = app.db.bot(result["bot_id"].as_str().unwrap()).unwrap();
     assert_eq!(bot.name, "Harold");
-    assert!(bot.memory.contains("Built from project"));
+    assert!(crate::memory_notes::text(&app.db, &bot.id).contains("Built from project"));
     assert!(!bot.profile.local_access);
     assert_eq!(bot.approval_mode, "inherit");
     let state = skill_state(&app.db.0.lock().unwrap(), "Harold review").unwrap();
@@ -336,13 +336,13 @@ async fn sync_exposes_three_versions_and_preserves_local_edits_after_merge() {
 }
 #[test]
 fn stale_instruction_memory_skill_or_origin_changes_never_overwrite() {
-    for field in ["instructions", "memory", "skill", "origin"] {
+    for field in ["instructions", "skill", "origin"] {
         let app = crate::tests::app();
         let actor = crate::tests::bot(&app.db, "codex");
         let bot = created(&app.db, &actor);
         let (id, _, v) = ready(&app.db, &bot, &bot.id, "two");
         match field {
-            "instructions" | "memory" => app
+            "instructions" => app
                 .db
                 .save_bot_text(&bot.id, field, "Newer user edit", None)
                 .unwrap(),

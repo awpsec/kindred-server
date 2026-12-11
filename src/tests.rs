@@ -381,7 +381,7 @@ fn model_and_thinking_survive_reopen_of_existing_database() {
         let b = db.bot("existing").unwrap();
         assert_eq!(b.reasoning_effort, "high");
         assert_eq!(b.instructions, "keep instructions");
-        assert_eq!(b.memory, "keep memory");
+        assert_eq!(crate::memory_notes::text(&db, &b.id), "keep memory");
     }
     std::fs::remove_file(&path).unwrap();
     let _ = std::fs::remove_file(format!("{}.lock", path.display()));
@@ -691,7 +691,7 @@ fn legacy_bot_profile_migration_preserves_identity_and_history() {
     {
         let db = Db::open(path.to_str().unwrap()).unwrap();
         let b = db.bot("old").unwrap();
-        assert_eq!(b.memory, "remember me");
+        assert_eq!(crate::memory_notes::text(&db, "old"), "remember me");
         assert_eq!(b.profile.shape, "round");
         let mut b = b;
         b.profile.shape = "ghost".into();
@@ -1007,9 +1007,10 @@ fn bot_text_limits_preserve_memory_on_failed_write() {
     app.db.save_bot_text(&b.id, "memory", &memory, None).unwrap();
     assert!(app.db.save_bot_text(&b.id, "memory", &(memory.clone()+"x"), None).is_err());
     let mut saved = app.db.bot(&b.id).unwrap();
-    assert_eq!(saved.memory, memory);
+    assert_eq!(saved.memory, "");
+    assert!(crate::memory_notes::text(&app.db, &b.id).starts_with("éé"));
     app.db.save_bot(&saved).unwrap();
-    saved.memory.push('x');
+    saved.memory = memory.clone() + "x";
     assert!(app.db.save_bot(&saved).is_err());
 }
 

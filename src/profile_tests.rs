@@ -855,7 +855,7 @@ async fn workspace_transfer_preserves_history_and_attachments_without_credential
         .app(other["profile_id"].as_str().unwrap())
         .unwrap();
     let copied = target.db.bot(&bot.id).unwrap();
-    assert_eq!(copied.memory, bot.memory);
+    assert_eq!(crate::memory_notes::text(&target.db, &bot.id), bot.memory);
     assert!(!copied.profile.local_access);
     assert!(copied.profile.local_device_id.is_empty());
     assert_eq!(target.db.run(&run).unwrap().status, "interrupted");

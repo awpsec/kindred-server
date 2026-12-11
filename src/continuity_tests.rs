@@ -655,7 +655,7 @@ fn migration_preserves_legacy_records_and_rejects_future_schema() {
     for _ in 0..3 {
         continuity::migrate(&db.0.lock().unwrap()).unwrap();
     }
-    assert_eq!(db.bot(&b.id).unwrap().memory, "Existing memory");
+    assert_eq!(crate::memory_notes::text(&db, &b.id), "Existing memory");
     assert_eq!(db.run(&run.id).unwrap().chat_id, run.chat_id);
     assert!(
         continuity::search_for(&db, &run, None, "Legacy")
@@ -959,16 +959,18 @@ async fn room_memory_append_preserves_private_facts_without_a_dm_or_read() {
             assert_ne!(result["failed"], true, "{result}");
             assert!(!result.to_string().contains("PRIVATE_EXISTING_FACT"));
         }
-        expected.push_str(&format!("\n\n{addition}"));
-        assert_eq!(app.db.bot(&b.id).unwrap().memory, expected);
+        expected.push_str(&format!("\n{addition}"));
+        assert_eq!(crate::memory_notes::text(&app.db, &b.id), expected);
         let replace = crate::runtime::call_tool(&app, &b, &run, "remember", json!({"mode":"replace","text":"discard everything"})).await.unwrap();
         assert_eq!(replace["failed"], true);
-        assert_eq!(app.db.bot(&b.id).unwrap().memory, expected);
-        assert_eq!(app.db.bot(&teammate.id).unwrap().memory, "TEAMMATE_PRIVATE_FACT");
+        assert_eq!(crate::memory_notes::text(&app.db, &b.id), expected);
+        assert_eq!(crate::memory_notes::text(&app.db, &teammate.id), "TEAMMATE_PRIVATE_FACT");
     }
     let read = crate::runtime::call_tool(&app, &b, &dm, "memory_read", json!({})).await.unwrap();
     let content: Value = serde_json::from_str(read["text"].as_str().unwrap()).unwrap();
-    assert_eq!(content["memory"], expected);
+    let mut shown: Vec<String> = content["items"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().splitn(3, ' ').nth(2).unwrap().to_owned()).collect();
+    shown.reverse();
+    assert_eq!(shown.join("\n"), expected);
     let specs = crate::runtime::tool_specs();
     let remember = specs.iter().find(|s| s["name"] == "remember").unwrap();
     assert!(remember.to_string().contains("append"));
@@ -980,25 +982,21 @@ async fn room_memory_append_preserves_private_facts_without_a_dm_or_read() {
 async fn memory_append_rejections_preserve_prior_memory_and_invalidation() {
     let app = app();
     let (b, run) = setup(&app.db);
-    let prior = "x".repeat(crate::db::BOT_MEMORY_MAX_BYTES - 2);
-    app.db.save_bot_text(&b.id, "memory", &prior, None).unwrap();
-    let overflow = crate::runtime::call_tool(&app, &b, &run, "remember", json!({"mode":"append","text":"New standing rule retained beyond the working-memory cap."})).await.unwrap();
-    assert_ne!(overflow["failed"], true, "{overflow}");
-    assert_eq!(app.db.bot(&b.id).unwrap().memory, prior);
-    let all = crate::memory_maintenance::read(&app.db, &run, &json!({"offset":prior.len()})).unwrap();
-    assert!(all.to_string().contains("New standing rule retained beyond"));
+    app.db.save_bot_text(&b.id, "memory", "Prior fact", None).unwrap();
+    let added = crate::runtime::call_tool(&app, &b, &run, "remember", json!({"mode":"append","text":"New standing rule retained."})).await.unwrap();
+    assert_ne!(added["failed"], true, "{added}");
+    assert_eq!(crate::memory_notes::text(&app.db, &b.id), "Prior fact\nNew standing rule retained.");
     for args in [json!({"mode":"append","text":"  "}), json!({"mode":"bogus","text":"replace"})] {
         let result = crate::runtime::call_tool(&app, &b, &run, "remember", args).await.unwrap();
         assert_eq!(result["failed"], true);
-        assert_eq!(app.db.bot(&b.id).unwrap().memory, prior);
+        assert_eq!(crate::memory_notes::text(&app.db, &b.id), "Prior fact\nNew standing rule retained.");
     }
-    app.db.save_bot_text(&b.id, "memory", "Stale fact", None).unwrap();
     app.db.0.lock().unwrap().execute("INSERT INTO continuity_memory_guard(bot_id,invalidated) VALUES(?,1)", [&b.id]).unwrap();
     let result = crate::runtime::call_tool(&app, &b, &run, "remember", json!({"mode":"append","text":"New fact"})).await.unwrap();
     assert_ne!(result["failed"], true);
-    assert_eq!(crate::memory_maintenance::read(&app.db,&run,&json!({"pending_only":true})).unwrap()["memory"],"New fact");
-    assert_eq!(app.db.bot(&b.id).unwrap().memory, "Stale fact");
-    assert!(store::memory(&app.db, &run, "Stale fact").unwrap().is_null());
+    assert!(crate::memory_notes::text(&app.db, &b.id).ends_with("New fact"));
+    assert!(crate::memory_notes::context(&app.db, &run, 16_000).unwrap().is_null());
+    assert!(!crate::runtime::instructions(&app, &b, &run).unwrap().contains("Prior fact"));
 }
 
 #[test]

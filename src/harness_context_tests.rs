@@ -168,14 +168,15 @@ fn checkpoint_memory_clear_or_replace_invalidates_retained_and_inflight_history(
         bot.memory="PRIVATE_FORGOTTEN_MEMORY_SENTINEL".into();app.db.save_bot(&bot).unwrap();
         let run=start(&app,&bot,"Read initial memory");let first=prepare(&app,&bot,&run);
         finish(&app,&bot,&run,&first);
-        bot.memory=replacement.into();app.db.save_bot(&bot).unwrap();
+        // The owner editor clears memory, or adds a correcting note.
+        app.db.save_bot_text(&bot.id,"memory",replacement,None).unwrap();
         let next=start(&app,&bot,"Use current memory");let cold=prepare(&app,&bot,&next);
         assert!(!cold.resumed);assert_ne!(cold.session_id,first.session_id);
-        assert!(!cold.live_context.contains("PRIVATE_FORGOTTEN_MEMORY_SENTINEL"));
+        assert_eq!(cold.live_context.contains("PRIVATE_FORGOTTEN_MEMORY_SENTINEL"),!replacement.is_empty());
         finish(&app,&bot,&next,&cold);
         let current=start(&app,&bot,"Continue before another memory edit");
         let inflight=prepare(&app,&bot,&current);assert!(inflight.resumed);
-        bot.memory="Another owner correction during this turn".into();app.db.save_bot(&bot).unwrap();
+        app.db.save_bot_text(&bot.id,"memory","Another owner correction during this turn",None).unwrap();
         assert!(!harness_context::complete(&app,&bot,&current,&inflight,&checkpoint()).unwrap());
         app.db.finish(&current.id,"completed","Done","").unwrap();
         let after=start(&app,&bot,"Read corrected memory again");let reset=prepare(&app,&bot,&after);

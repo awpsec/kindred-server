@@ -84,6 +84,7 @@ const TABLES: &[&str] = &[
     "memory_archive",
     "memory_notes",
     "memory_note_tree",
+    "memory_note_quarantine",
     "continuity_obligations",
     "initiative_followups",
     "continuity_sessions",
@@ -328,6 +329,7 @@ impl Db {
                     | "memory_archive"
                     | "memory_notes"
                     | "memory_note_tree"
+                    | "memory_note_quarantine"
                     | "continuity_obligations"
                     | "initiative_followups"
                     | "continuity_sessions"
@@ -376,6 +378,7 @@ impl Db {
                     | "memory_archive"
                     | "memory_notes"
                     | "memory_note_tree"
+                    | "memory_note_quarantine"
                     | "continuity_obligations"
                     | "initiative_followups"
                     | "continuity_sessions"
@@ -416,6 +419,9 @@ impl Db {
             // Imported memory/guard rows fire ordinary revision triggers. Restore
             // the source version last so its immutable snapshots retain their CAS.
             if *table == "memory_versions" { tx.execute("DELETE FROM memory_versions", [])?; }
+            // Guard rows imported earlier already marked a quarantine; the
+            // packaged record is authoritative.
+            if *table == "memory_note_quarantine" { tx.execute("DELETE FROM memory_note_quarantine", [])?; }
             if *table == "subscription_accounts" { tx.execute("DELETE FROM subscription_accounts",[])?; }
             let sql = format!(
                 "INSERT INTO {table} ({}) VALUES({})",names.iter().map(|n|format!("\"{n}\"")).collect::<Vec<_>>().join(","),
@@ -437,6 +443,10 @@ impl Db {
         tx.execute("UPDATE memory_snapshots SET invalidated=1 WHERE bot_id IN(SELECT bot_id FROM continuity_memory_guard WHERE invalidated=1)", [])?;
         tx.execute("UPDATE memory_overflow SET status='invalidated' WHERE status<>'invalidated' AND bot_id IN(SELECT bot_id FROM continuity_memory_guard WHERE invalidated=1)", [])?;
         tx.execute("UPDATE memory_archive SET status='invalidated' WHERE status='active' AND bot_id IN(SELECT bot_id FROM continuity_memory_guard WHERE invalidated=1)", [])?;
+        // Packages without a quarantine record: every note predates the invalidation.
+        if !tables.contains_key("memory_note_quarantine") {
+            tx.execute("INSERT INTO memory_note_quarantine SELECT bot_id,(SELECT COALESCE(max(idx),-1) FROM memory_notes n WHERE n.bot_id=g.bot_id) FROM continuity_memory_guard g WHERE invalidated=1 ON CONFLICT(bot_id) DO UPDATE SET through=excluded.through", [])?;
+        }
         ensure!(tx.query_row("SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','awaiting_user','awaiting_approval','cancelling')",[],|r|r.get::<_,i64>(0))?==0,"A workspace with unfinished tasks cannot be imported");
         // Older packages infer folders from document metadata; register those too.
         crate::workspace_artifacts::migrate(&tx)?;

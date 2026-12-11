@@ -210,7 +210,7 @@ mod tests {
             .unwrap();
         let saved = app.db.bot(&b.id).unwrap();
         assert_eq!(saved.name, "New name");
-        assert_eq!(saved.memory, b.memory);
+        assert_eq!(crate::memory_notes::text(&app.db, &b.id), b.memory);
         assert_eq!(saved.instructions, b.instructions);
         assert_eq!(saved.provider, b.provider);
         assert_eq!(saved.model, b.model);

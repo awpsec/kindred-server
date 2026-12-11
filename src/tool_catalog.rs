@@ -122,7 +122,7 @@ mod tests {
         let run = app.db.run(&app.db.queue(&bot.id, "Remember my preference", 0).unwrap()).unwrap();
         let result = crate::runtime::call_tool(&app, &bot, &run, "tool_execute", json!({"name":"remember","arguments":{"text":"Use concise answers"}})).await.unwrap();
         assert_ne!(result["failed"], true);
-        assert!(app.db.bot(&bot.id).unwrap().memory.contains("Use concise answers"));
+        assert!(crate::memory_notes::text(&app.db, &bot.id).contains("Use concise answers"));
         let events = app.db.events(&run.id).unwrap();
         assert_eq!(events.iter().filter(|e| e["kind"] == "tool_requested" && e["body"]["tool"] == "remember").count(), 1);
     }

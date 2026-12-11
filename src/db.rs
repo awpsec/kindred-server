@@ -309,6 +309,7 @@ impl Db {
         crate::initiative_followups::init(&c)?;
         crate::memory_maintenance::migrate(&c)?;
         crate::memory_notes::migrate(&c)?;
+        crate::memory_maintenance::absorb_all(&c)?;
         crate::work_rules::migrate(&c)?;
         crate::visual_panels::migrate(&c)?;
         crate::workspace_artifacts::migrate(&c)?;
@@ -462,7 +463,7 @@ impl Db {
             changed == 1,
             "This text changed while you were editing. Reopen the editor to review the latest version; your edits are still here."
         );
-        if field == "memory" { crate::memory_maintenance::editor_replaced(&tx, id, value)?; }
+        if field == "memory" { crate::memory_maintenance::owner_saved(&tx, id, value)?; }
         tx.commit()?;
         Ok(())
     }
@@ -1212,7 +1213,9 @@ pub(crate) fn write_bot(c: &Connection, b: &Bot, preserve_text: bool) -> Result<
             c.execute("UPDATE chats SET name=? WHERE id=?", params![new.join(", "),id])?;
         }
     }
-    c.execute("INSERT INTO bots(id,name,instructions,provider,model,memory,auto_approve,profile,reasoning_effort,approval_mode) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,instructions=CASE WHEN ?11 THEN bots.instructions ELSE excluded.instructions END,provider=excluded.provider,model=excluded.model,memory=CASE WHEN ?11 THEN bots.memory ELSE excluded.memory END,auto_approve=excluded.auto_approve,profile=excluded.profile,reasoning_effort=excluded.reasoning_effort,approval_mode=excluded.approval_mode", params![b.id,b.name,b.instructions,b.provider,b.model,b.memory,b.auto_approve,serde_json::to_string(&stored_profile)?,b.reasoning_effort,b.approval_mode,preserve_text])?;
+    c.execute("INSERT INTO bots(id,name,instructions,provider,model,memory,auto_approve,profile,reasoning_effort,approval_mode) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,instructions=CASE WHEN ?11 THEN bots.instructions ELSE excluded.instructions END,provider=excluded.provider,model=excluded.model,memory=CASE WHEN ?11 OR excluded.memory='' THEN bots.memory ELSE excluded.memory END,auto_approve=excluded.auto_approve,profile=excluded.profile,reasoning_effort=excluded.reasoning_effort,approval_mode=excluded.approval_mode", params![b.id,b.name,b.instructions,b.provider,b.model,b.memory,b.auto_approve,serde_json::to_string(&stored_profile)?,b.reasoning_effort,b.approval_mode,preserve_text])?;
+    // Memory text is only ever an addition: it becomes notes right away.
+    crate::memory_maintenance::absorb(c, &b.id)?;
     crate::avatar_profiles::write(c, &b.id, &b.profile, &stored_profile)?;
     Ok(())
 }
