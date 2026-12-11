@@ -143,6 +143,7 @@ mod tests;
 mod timezone;
 mod uploads;
 mod user_tasks;
+mod secret_entry;
 mod vm;
 mod vm_maintenance;
 mod vnc;

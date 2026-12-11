@@ -477,7 +477,7 @@ async fn codex_rpc(app: &App, bot: &Bot, run: &Run, rpc: &mut Rpc) -> Result<Str
                     );
                     ensure!(
                         questions.iter().all(|q| q["isSecret"] != true),
-                        "Sensitive input belongs in a human computer handoff, not a chat question. Use request_user_action."
+                        "Sensitive input belongs on a secure entry card, not a chat question. Use request_secret."
                     );
                     for question in questions {
                         let text = runtime::string(question, "question")?;
@@ -1129,7 +1129,7 @@ for line in sys.stdin:
             .unwrap_err();
             assert!(
                 error.to_string().contains(if mode == "secret" {
-                    "human computer handoff"
+                    "secure entry card"
                 } else {
                     "stopped before its model turn"
                 }),

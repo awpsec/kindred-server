@@ -9,7 +9,7 @@ fn core(name: &str) -> bool {
         "kindred_guide" | "remember" | "memory_read" | "memory_compact" |
         "computer_screenshot" | "computer_click" | "computer_type" |
         "computer_key" | "computer_scroll" | "computer_open_url" | "computer_browser_task" |
-        "guest_exec" | "ask_question" | "request_user_action" | "routine_complete")
+        "guest_exec" | "ask_question" | "request_user_action" | "request_secret" | "routine_complete")
 }
 
 pub fn available(app: &App, bot: &Bot, run: &Run) -> Vec<Value> {

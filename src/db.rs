@@ -290,6 +290,7 @@ impl Db {
         crate::workspace_transfer::migrate(&c)?;
         crate::workspace_import::migrate(&c)?;
         crate::user_tasks::migrate(&c)?;
+        crate::secret_entry::migrate(&c)?;
         crate::screen_control::migrate(&c)?;
         crate::vm_maintenance::migrate(&c)?;
         crate::questions::migrate(&c)?;
@@ -664,6 +665,7 @@ impl Db {
         Ok(run)
     }
     pub fn finish(&self, id: &str, status: &str, output: &str, error: &str) -> Result<()> {
+        if !matches!(status, "running" | "awaiting_user" | "awaiting_approval") { crate::secret_entry::forget_run(id); }
         let mut c = self.0.lock().unwrap();
         let c = c.transaction()?;
         if !crate::routine_completion::current(&c,id)? {c.commit()?;return Ok(());}

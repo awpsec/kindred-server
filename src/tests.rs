@@ -1108,3 +1108,56 @@ async fn live_stream_signals_writes_but_not_reads() {
     assert!(next(&mut res).await.expect("write must signal").starts_with("data: "));
     server.abort();
 }
+#[tokio::test]
+async fn secure_entry_over_http_reaches_tools_only_by_reference() {
+    use std::future::IntoFuture;
+    let app = app();
+    let b = bot(&app.db, "codex");
+    let id = app.db.queue(&b.id, "Deploy with my token", 0).unwrap();
+    app.db.claim().unwrap();
+    let run = app.db.run(&id).unwrap();
+    let (a, bb, r) = (app.clone(), b.clone(), run.clone());
+    let ask = tokio::spawn(async move {
+        crate::runtime::call_tool(&a, &bb, &r, "request_secret", json!({"title":"Deploy token","reason":"To publish the site","fields":[{"name":"token","label":"API token","kind":"api_key"}]})).await
+    });
+    let request = loop {
+        if let Some(id) = app.db.0.lock().unwrap().query_row("SELECT id FROM secret_requests WHERE run_id=?", [&run.id], |r| r.get::<_, String>(0)).ok() { break id; }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let chat = app.db.chat_messages(&run.chat_id).unwrap();
+    let card = chat.iter().find(|m| m["kind"] == "secret_request").unwrap();
+    assert_eq!(card["secret_request"]["fields"][0]["kind"], "api_key");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/secret-requests/{request}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, crate::web::router(app.clone())).into_future());
+    let client = reqwest::Client::new();
+    let unauthenticated = client.post(&url).json(&json!({"action":"submit","values":{"token":"tok-VERY-SECRET-123"}})).send().await.unwrap();
+    assert!(!unauthenticated.status().is_success());
+    let response = client.post(&url).bearer_auth(&app.token).json(&json!({"action":"submit","values":{"token":"tok-VERY-SECRET-123"}})).send().await.unwrap();
+    assert!(response.status().is_success());
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("tok-VERY-SECRET-123") && body.contains("submitted"));
+    let result = ask.await.unwrap().unwrap();
+    let parsed: Value = serde_json::from_str(result["text"].as_str().unwrap()).unwrap();
+    let reference = parsed["fields"]["token"]["secret_ref"].as_str().unwrap().to_owned();
+    assert!(reference.starts_with("secret:"));
+    // The approval the person sees names the reference, never the value.
+    let (a, bb, r, rf) = (app.clone(), b.clone(), run.clone(), reference.clone());
+    let exec = tokio::spawn(async move {
+        crate::runtime::call_tool(&a, &bb, &r, "guest_exec", json!({"command":"./publish","secrets":{"DEPLOY_TOKEN":rf}})).await
+    });
+    let approvals = loop {
+        let p = app.db.approvals().unwrap();
+        if !p.is_empty() { break p; }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert!(approvals[0].to_string().contains(&reference));
+    app.db.decide(approvals[0]["id"].as_str().unwrap(), false).unwrap();
+    assert_eq!(exec.await.unwrap().unwrap()["failed"], true);
+    let bad = crate::runtime::call_tool(&app, &b, &run, "computer_type", json!({"secret_ref":"secret:forged"})).await.unwrap();
+    assert_eq!(bad["failed"], true);
+    let dump: String = app.db.0.lock().unwrap().query_row("SELECT group_concat(x) FROM (SELECT body x FROM events UNION ALL SELECT body FROM chat_messages UNION ALL SELECT body FROM secret_requests UNION ALL SELECT args FROM approvals)", [], |r| r.get(0)).unwrap();
+    assert!(!dump.contains("tok-VERY-SECRET-123"));
+    server.abort();
+}
+
