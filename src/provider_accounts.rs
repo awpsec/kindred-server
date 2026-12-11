@@ -902,13 +902,7 @@ mod tests {
             "Custom provider completed."
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(
-            app.db
-                .bot(&bot.id)
-                .unwrap()
-                .memory
-                .contains("Custom provider memory")
-        );
+        assert!(crate::memory_notes::text(&app.db, &bot.id).contains("Custom provider memory"));
         let Json(usage) = usage(State(app), Path(id)).await.ok().unwrap();
         assert_eq!(usage["bots"][0]["requests"], 2);
         assert_eq!(usage["bots"][0]["unreported_tokens"], 2);

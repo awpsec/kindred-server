@@ -580,13 +580,7 @@ mod tests {
             "Discovered model completed."
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(
-            app.db
-                .bot(&bot.id)
-                .unwrap()
-                .memory
-                .contains("Discovered model memory")
-        );
+        assert!(crate::memory_notes::text(&app.db, &bot.id).contains("Discovered model memory"));
         let Json(usage) =
             provider_accounts::usage(State(app.clone()), axum::extract::Path(id.into()))
                 .await

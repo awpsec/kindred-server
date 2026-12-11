@@ -130,7 +130,7 @@ async fn real_sdk_converts_a_workspace_and_merges_an_origin_sync() {
             .finish(&run.id, "completed", "Review ready", "")
             .unwrap();
         actor = app.db.bot(result["bot_id"].as_str().unwrap()).unwrap();
-        assert!(actor.memory.contains("Built from project"));
+        assert!(crate::memory_notes::text(&app.db, &actor.id).contains("Built from project"));
         if version == "one" {
             actor.instructions.push_str(" Local rule");
             app.db.save_bot(&actor).unwrap();

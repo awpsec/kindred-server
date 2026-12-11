@@ -1559,7 +1559,7 @@ for line in sys.stdin:
             "Memory saved."
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(app.db.bot(&bot.id).unwrap().memory, "Concise reports");
+        assert_eq!(crate::memory_notes::text(&app.db, &bot.id), "Concise reports");
         assert!(!app.db.events(&id).unwrap().is_empty());
         server.abort();
     }
