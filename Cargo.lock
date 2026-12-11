@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "kindred"
-version = "0.92.0"
+version = "0.92.1"
 dependencies = [
  "anyhow",
  "axum",
