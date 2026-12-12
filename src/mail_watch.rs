@@ -563,7 +563,7 @@ pub async fn control(app: &App, owner: Option<&str>, id: &str, action: &str) -> 
         "DELETE FROM mail_receipts WHERE watch_id=? AND run_id IS NULL",
         [id],
     )?;
-    let cancelled=tx.execute("UPDATE runs SET status='cancelled',error='Inbox monitor paused before this task started' WHERE status='queued' AND id IN (SELECT run_id FROM mail_runs WHERE watch_id=?)",[id])?;
+    let cancelled=tx.execute("UPDATE runs SET status='cancelled',error='Inbox monitor paused before this task started' WHERE status='queued' AND COALESCE((SELECT root_run_id FROM routine_execution WHERE run_id=runs.id),id) IN (SELECT run_id FROM mail_runs WHERE watch_id=?)",[id])?;
     if action == "remove" {
         tx.execute("DELETE FROM mail_push_receipts WHERE watch_id=?", [id])?;
         tx.execute("DELETE FROM mail_receipts WHERE watch_id=?", [id])?;
@@ -594,8 +594,20 @@ pub async fn read_message(app:&App,run:&db::Run,id:&str)->Result<Value> {
     let _guard=app.mail_lock.lock().await;
     ensure!(!app.account_disabled() && app.db.transfer_status()?.is_null(),"Workspace unavailable");
     ensure!(!id.is_empty() && id.bytes().all(|b|b.is_ascii_alphanumeric()),"Use the message_id from this inbox event");
-    let account:Option<String>=app.db.0.lock().unwrap().query_row("SELECT w.account_id FROM mail_runs m JOIN mail_watches w ON w.id=m.watch_id JOIN mail_receipts r ON r.watch_id=w.id JOIN runs task ON task.id=m.run_id WHERE m.run_id=? AND r.run_id=m.run_id AND r.message_id=? AND w.bot_id=? AND task.bot_id=w.bot_id AND task.status='running' AND json_extract(w.body,'$.enabled')=1",params![run.id,id,run.bot_id],|r|r.get(0)).optional()?;
-    let account=account.context("This message is not assigned to this active inbox check")?;
+    // A retry keeps the original receipt, but only the current attempt may read it.
+    let account: String = {
+        let c = app.db.0.lock().unwrap();
+        ensure!(crate::routine_completion::current(&c, &run.id)?, "This inbox check was superseded");
+        let root = crate::routine_completion::root(&c, &run.id)?.unwrap_or_else(|| run.id.clone());
+        c.query_row(
+            "SELECT w.account_id FROM mail_runs m JOIN mail_watches w ON w.id=m.watch_id
+             JOIN mail_receipts r ON r.watch_id=w.id AND r.run_id=m.run_id
+             JOIN runs task ON task.id=?1 AND task.bot_id=w.bot_id
+             WHERE m.run_id=?2 AND m.kind='mail' AND r.message_id=?3 AND w.bot_id=?4
+               AND task.status='running' AND json_extract(w.body,'$.enabled')=1",
+            params![run.id,root,id,run.bot_id], |r| r.get(0)
+        ).optional()?.context("This message is not assigned to this active inbox check")?
+    };
     let message = if codex_gmail::is_account(&account) {
         codex_gmail::read(app,run,&account,id).await?
     } else {
@@ -634,6 +646,8 @@ fn history(v: &Value) -> Result<String> {
     );
     Ok(s.into())
 }
+const BACKLOG_FULL: &str = "Gmail monitoring is waiting for the bot to catch up. New mail will be checked again as the queue clears.";
+
 async fn sync(app: &App, w: &mut Watch) -> Result<()> {
     ensure!(
         !app.account_disabled() && app.db.transfer_status()?.is_null(),
@@ -658,21 +672,20 @@ async fn sync(app: &App, w: &mut Watch) -> Result<()> {
     // A push arriving during HTTP calls must remain scheduled after this cursor commits.
     let fresh = read(&tx, &w.input.id)?;
     w.push_at = fresh.push_at.max(w.push_at);
-    let pending: i64 = tx.query_row(
-        "SELECT count(*) FROM mail_receipts WHERE watch_id=? AND run_id IS NULL",
-        [&w.input.id],
-        |r| r.get(0),
-    )?;
-    ensure!(
-        pending + messages.len() as i64 <= 10000,
-        "This inbox has 10,000 messages awaiting its bot. Resolve its pending task before continuing; the Gmail cursor has been preserved"
-    );
+    // Overlapping searches often return IDs we already hold. Count only unique
+    // pending deliveries, rolling back the entire page and cursor on overflow.
     for (id, body) in messages {
         tx.execute(
             "INSERT OR IGNORE INTO mail_receipts VALUES(?,?,?,?,NULL)",
             params![w.input.id, id, body.to_string(), now],
         )?;
     }
+    let pending: i64 = tx.query_row(
+        "SELECT count(*) FROM mail_receipts WHERE watch_id=? AND run_id IS NULL",
+        [&w.input.id],
+        |r| r.get(0),
+    )?;
+    ensure!(pending <= 10000, BACKLOG_FULL);
     w.history_id = cursor;
     w.checked_at = now;
     w.error.clear();
@@ -902,7 +915,7 @@ pub fn queue_pending(db: &Db) -> Result<()> {
             continue;
         }
         if codex_gmail::is_account(&w.input.account_id)
-            && (w.status == "error" || !codex_gmail::permitted(&tx,&w)) {
+            && ((w.status == "error" && w.error != BACKLOG_FULL) || !codex_gmail::permitted(&tx,&w)) {
             continue;
         }
         let rows=tx.prepare("SELECT message_id,body FROM mail_receipts WHERE watch_id=? AND run_id IS NULL ORDER BY received,message_id LIMIT 25")?.query_map([&id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;

@@ -394,3 +394,80 @@ fn codex_gmail_parses_text_only_results_and_rejects_failures() {
     reply["isError"] = json!(true);
     assert!(super::payload(reply).is_err());
 }
+
+#[tokio::test]
+async fn codex_overlapping_searches_count_only_new_mail_and_a_full_queue_can_drain() {
+    let (app, bot, watch, _log) = fixture("backlog").await;
+    let id = watch["id"].as_str().unwrap();
+    // Leave room for exactly one new receipt. The search finds one old ID
+    // and one new ID, then repeats both on every subsequent poll.
+    {
+        let c = app.db.0.lock().unwrap();
+        c.execute("WITH RECURSIVE batch(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM batch WHERE n<9998)
+            INSERT INTO mail_receipts SELECT ?,'msg'||n,json_object('message_id','msg'||n),1,NULL FROM batch",[id]).unwrap();
+        c.execute(
+            "INSERT INTO mail_receipts VALUES(?,'abc123','{}',1,NULL)",
+            [id],
+        )
+        .unwrap();
+    }
+    assert_eq!(poll(&app, &bot, &watch).await["status"], "fast");
+    let full = poll(&app, &bot, &watch).await;
+    assert_eq!(full["status"], "fast");
+    let pending = || {
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM mail_receipts WHERE watch_id=? AND run_id IS NULL",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(pending(), 10000);
+    app.db
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE mail_receipts SET message_id='other' WHERE watch_id=? AND message_id='def456'",
+            [id],
+        )
+        .unwrap();
+    let failed = poll(&app, &bot, &watch).await;
+    assert_eq!(failed["status"], "error");
+    assert_eq!(failed["history_id"], full["history_id"]);
+    assert_eq!(pending(), 10000);
+    queue_pending(&app.db).unwrap();
+    assert_eq!(pending(), 9975);
+    assert_eq!(poll(&app, &bot, &watch).await["status"], "fast");
+    assert_eq!(pending(), 9976);
+}
+
+#[tokio::test]
+async fn codex_mail_recovery_reads_only_the_original_assignment_and_stops_on_pause() {
+    let (app, bot, watch, _log) = fixture("recovery").await;
+    poll(&app, &bot, &watch).await;
+    queue_pending(&app.db).unwrap();
+    let run = app.db.claim_bot(&bot.id).unwrap().unwrap();
+    app.db
+        .finish(&run.id, "failed", "", "temporary outage")
+        .unwrap();
+    let next = app.db.continue_task(&run.id).unwrap();
+    let retry = app.db.claim_bot(&bot.id).unwrap().unwrap();
+    assert_eq!(retry.id, next);
+    assert!(read_message(&app, &run, "def456").await.is_err());
+    assert!(read_message(&app, &retry, "unknown").await.is_err());
+    assert_eq!(
+        read_message(&app, &retry, "def456").await.unwrap()["failed"],
+        false
+    );
+    app.db.finish(&next, "failed", "", "interrupted").unwrap();
+    let queued = app.db.continue_task(&next).unwrap();
+    control(&app, Some(&bot.id), watch["id"].as_str().unwrap(), "pause")
+        .await
+        .unwrap();
+    assert_eq!(app.db.run(&queued).unwrap().status, "cancelled");
+}

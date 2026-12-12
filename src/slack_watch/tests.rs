@@ -101,6 +101,43 @@ fn overlapping_rules_retries_and_broadcasts_deliver_once() {
     assert!(prompt.contains("<@U123> can you help?"));
 }
 #[test]
+fn reconnect_keeps_events_pending_without_changing_reply_permission() {
+    for writable in [false, true] {
+        let (app, mut a, w) = setup();
+        if writable {
+            a.scopes.push("chat:write".into());
+            app.db
+                .0
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE slack_accounts SET body=? WHERE id=?",
+                    params![serde_json::to_string(&a).unwrap(), a.id],
+                )
+                .unwrap();
+        }
+        let message = event(&a, "100.2", "C123", "channel", "Can you help?");
+        assert_eq!(ingest(&app.db, &a, &message).unwrap(), 1);
+        age(&app.db);
+        for status in ["connecting", "error"] {
+            health(&app.db, &a.id, &a.revision, status, "").unwrap();
+            queue_pending(&app.db).unwrap();
+            assert_eq!(count(&app.db, "slack_runs"), 0);
+            assert_eq!(view(&app, None).unwrap()["items"][0]["pending_messages"], 1);
+        }
+        health(&app.db, &a.id, &a.revision, "connected", "").unwrap();
+        queue_pending(&app.db).unwrap();
+        let run = app.db.claim_bot(&w.bot_id).unwrap().unwrap();
+        assert!(run.prompt.contains(&format!(r#""can_reply":{writable}"#)));
+        assert_eq!(
+            can_reply(&app.db.0.lock().unwrap(), &run.id).unwrap(),
+            writable
+        );
+        assert_eq!(view(&app, None).unwrap()["items"][0]["pending_messages"], 0);
+    }
+}
+
+#[test]
 fn matching_distinguishes_dm_channels_and_exact_mentions() {
     let (app, a, _) = setup();
     for (ts, channel, kind, text, expected) in [

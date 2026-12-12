@@ -765,7 +765,9 @@ pub fn queue_pending(db: &Db) -> Result<()> {
         {
             continue;
         }
-        let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM slack_watches w JOIN bots b ON b.id=w.bot_id JOIN slack_accounts a ON a.id=w.account_id WHERE w.id=? AND json_extract(w.body,'$.enabled')=1 AND json_extract(a.body,'$.status')!='disconnected' AND COALESCE(json_extract(b.profile,'$.archived'),0)=0) AND NOT EXISTS(SELECT 1 FROM runs WHERE bot_id=? AND status IN('queued','running','awaiting_user','awaiting_approval','cancelling'))",params![w.id,w.bot_id],|r|r.get(0))?;
+        // Keep receipts pending through Socket Mode reconnects. Assigning them
+        // now would permanently mark otherwise eligible replies as listen-only.
+        let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM slack_watches w JOIN bots b ON b.id=w.bot_id JOIN slack_accounts a ON a.id=w.account_id WHERE w.id=? AND json_extract(w.body,'$.enabled')=1 AND json_extract(a.body,'$.status')='connected' AND COALESCE(json_extract(b.profile,'$.archived'),0)=0) AND NOT EXISTS(SELECT 1 FROM runs WHERE bot_id=? AND status IN('queued','running','awaiting_user','awaiting_approval','cancelling'))",params![w.id,w.bot_id],|r|r.get(0))?;
         if !active {
             continue;
         }
