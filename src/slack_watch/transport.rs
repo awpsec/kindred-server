@@ -20,9 +20,10 @@ pub(super) async fn api(
     method: &str,
     fields: &[(&str, &str)],
 ) -> Result<(Value, Vec<String>)> {
-    api_at(token, method, fields, "https://slack.com/api").await
+    api_at(token, method, fields, API).await
 }
-async fn api_at(
+pub(super) const API: &str = "https://slack.com/api";
+pub(super) async fn api_at(
     token: &str,
     method: &str,
     fields: &[(&str, &str)],
@@ -31,12 +32,15 @@ async fn api_at(
     ensure!(
         matches!(
             method,
-            "auth.test" | "apps.connections.open" | "conversations.list" | "conversations.info"
+            "auth.test" | "apps.connections.open" | "conversations.list" | "conversations.info" | "chat.postMessage"
         ),
         "Unsupported Slack method"
     );
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
+    let mut http = reqwest::Client::builder();
+    if method == "chat.postMessage" {
+        http = http.retry(reqwest::retry::never());
+    }
+    let http = http.timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let encoded = reqwest::Url::parse_with_params("https://slack.com/", fields)?
@@ -189,7 +193,9 @@ async fn listen(app: &App, a: &Account) -> Result<()> {
     .await
     .map_err(|_| anyhow::anyhow!("Slack event connection timed out"))?
     .map_err(|_| anyhow::anyhow!("Slack event connection unavailable"))?;
-    receive(app, a, socket).await
+    let mut listener = a.clone();
+    listener.scopes = scopes;
+    receive(app, &listener, socket).await
 }
 async fn receive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     app: &App,

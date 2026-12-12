@@ -98,8 +98,25 @@ pub fn tool_specs_for_run(app: &App, bot: &Bot, run: &Run) -> Vec<Value> { tool_
 fn tool_specs_scoped(app: &App, bot: &Bot, run_id: Option<&str>) -> Vec<Value> {
     let mut specs = tool_specs();
     specs.extend(crate::slack_watch::specs(app));
+    if run_id.is_some_and(|id| {
+        crate::slack_watch::can_reply(&app.db.0.lock().unwrap(), id).unwrap_or(false)
+    }) {
+        specs.push(crate::slack_watch::reply_spec());
+    }
     let scheduled=app.db.0.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM runs r WHERE r.bot_id=?1 AND (?2 IS NULL OR r.id=?2) AND r.status IN ('queued','running','awaiting_user','awaiting_approval') AND (EXISTS(SELECT 1 FROM routine_runs WHERE run_id=r.id) OR EXISTS(SELECT 1 FROM routine_execution WHERE run_id=r.id)))",rusqlite::params![bot.id,run_id],|r|r.get::<_,bool>(0)).unwrap_or(false);
-    if !scheduled { specs.retain(|s|s["name"]!="routine_complete"); }
+    if !scheduled {
+        specs.retain(|s|s["name"]!="routine_complete");
+    } else if run_id.is_some_and(|id| {
+        crate::routine_completion::monitor_origin(&app.db.0.lock().unwrap(), id)
+            .is_ok_and(|origin| origin == Some("slack"))
+    }) {
+        if let Some(spec) = specs.iter_mut().find(|s| s["name"] == "routine_complete") {
+            spec["inputSchema"]["properties"]["notify_owner"] = json!({
+                "type":"boolean",
+                "description":"Only for a separate Kindred alert requested in the saved Slack monitor. Never for a reply or delivery confirmation."
+            });
+        }
+    }
     let initiative = run_id.is_some_and(|id| crate::initiative::is_run(&app.db.0.lock().unwrap(),id).unwrap_or(false));
     if initiative {
         specs.push(json!({"type":"function","name":"initiative_checkpoint","description":"Save concise initiative follow-ups: open topics, source references, verified state, draft IDs and what was already reported. Clear completed/dismissed topics. Empty notes clears the list. Notes never grant permission or change routines. Optional next_check defers the next check to a Unix timestamp at least four hours away; daytime and daily budget still apply.","inputSchema":{"type":"object","properties":{"notes":{"type":"string","maxLength":8000},"next_check":{"type":"integer"}},"required":["notes"],"additionalProperties":false}}));
@@ -736,7 +753,7 @@ pub async fn approve_required(
     // Resolve on every action so live preference changes also affect an existing run.
     let connector_override = if matches!(
         tool,
-        "claude_connector" | "codex_connector" | "connector_execute"
+        "claude_connector" | "codex_connector" | "connector_execute" | "slack_reply"
     ) {
         crate::connector_policy::approval_override(&app.db, &bot.id, args)?
     } else {
@@ -840,7 +857,7 @@ async fn call_tool_inner(
         crate::provider_retry::require_certain_guest_effect(app, run)?;
     }
     ensure!(
-        matches!(name, "computer_browser_task" | "initiative_checkpoint") || tool_specs()
+        matches!(name, "computer_browser_task" | "initiative_checkpoint" | "slack_reply") || tool_specs()
             .into_iter()
             .chain(crate::local_access::specs())
             .chain(crate::slack_watch::specs(app))
@@ -901,7 +918,7 @@ async fn call_tool_inner(
         );
     }
     ensure!(!app.db.cancelled(&run.id), "run cancelled");
-    if !matches!(name, "connector_execute" | "codex_connector") {
+    if !matches!(name, "connector_execute" | "codex_connector" | "slack_reply") {
         app.db
             .event(&run.id, "tool_started", json!({"tool":name,"args":args}))?;
     }
@@ -1125,6 +1142,7 @@ async fn call_tool_inner(
         "codex_connector" => crate::codex_connectors::execute(app, bot, run, &args).await?,
         "codex_connector_tools" => json!({"text":crate::codex_connectors::tools(app,bot,&args).await?.to_string()}),
         "connector_result_read" => crate::connector_results::read(&app.db, run, &args)?,
+        "slack_reply" => crate::slack_watch::reply(app, bot, run, &args).await?,
         "slack_monitor_setup" => crate::slack_watch::setup_monitor(app,run,&args)?,
         "slack_monitors_list" => json!({"text":crate::slack_watch::view(app,Some(&bot.id))?.to_string()}),
         "slack_channels" => json!({"text":crate::slack_watch::channels(app,string(&args,"account_id")?,args["cursor"].as_str().unwrap_or("")).await?.to_string()}),

@@ -76,6 +76,9 @@ fn source(c: &Connection, bot: &str, chat: &str, seq: i64) -> Result<Option<Stri
     if !member(c, bot, chat)? {
         return Ok(None);
     }
+    member_source(c, bot, chat, seq)
+}
+fn member_source(c: &Connection, bot: &str, chat: &str, seq: i64) -> Result<Option<String>> {
     let Some(sender) = owner(c, bot, chat)? else {
         return Ok(None);
     };
@@ -163,12 +166,22 @@ pub fn save(db: &Db, run: &Run, args: &Value) -> Result<Value> {
 }
 pub fn read(db: &Db, run: &Run, include_disabled: bool) -> Result<Value> {
     let c = db.0.lock().unwrap();
-    ensure!(
-        member(&c, &run.bot_id, &run.chat_id)?,
-        "Conversation membership required"
-    );
     let own_dm = run.chat_id == format!("dm-{}", run.bot_id);
-    let workspace = owner_only(&c, &run.bot_id, &run.chat_id)?;
+    // Keep the monitor subject to saved owner rules without reopening the
+    // conversation. This exception is only for assembling its private context.
+    let archived_monitor = own_dm && !include_disabled
+        && crate::routine_completion::monitor_origin(&c, &run.id)?.is_some()
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs r JOIN chats h ON h.id=r.chat_id
+             JOIN bots b ON b.id=r.bot_id WHERE r.id=? AND r.bot_id=? AND r.chat_id=?
+             AND h.archived=1 AND r.status IN ('queued','running')
+             AND COALESCE(json_extract(b.profile,'$.archived'),0)=0
+             AND EXISTS(SELECT 1 FROM json_each(h.members) WHERE value=r.bot_id))",
+            params![run.id, run.bot_id, run.chat_id], |r| r.get::<_,bool>(0),
+        )?;
+    ensure!(archived_monitor || member(&c, &run.bot_id, &run.chat_id)?,
+        "Conversation membership required");
+    let workspace = archived_monitor || owner_only(&c, &run.bot_id, &run.chat_id)?;
     let rows=c.prepare("SELECT rule_key,revision,source_chat,source_seq,source_hash,scope,enabled,body FROM standing_work_rules WHERE bot_id=?1 AND (enabled=1 OR ?2) ORDER BY rule_key")?
         .query_map(params![run.bot_id,include_disabled],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut items = Vec::new();
@@ -181,7 +194,12 @@ pub fn read(db: &Db, run: &Run, include_disabled: bool) -> Result<Value> {
         if !enabled && !include_disabled {
             continue;
         }
-        let valid = source(&c, &run.bot_id, &chat, seq)?.is_some_and(|s| hash(&s) == digest);
+        let instruction = if archived_monitor && chat == run.chat_id {
+            member_source(&c, &run.bot_id, &chat, seq)?
+        } else {
+            source(&c, &run.bot_id, &chat, seq)?
+        };
+        let valid = instruction.is_some_and(|s| hash(&s) == digest);
         if !valid && !include_disabled {
             continue;
         }

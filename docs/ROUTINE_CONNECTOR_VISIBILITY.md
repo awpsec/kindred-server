@@ -1,9 +1,9 @@
 # Routine connector visibility
 
-Read-only connector calls now publish a chat receipt when created, just like other connector actions. Previously reads were absent during execution and only appeared on completion if a result could be normalized into records; scheduled runs explicitly skipped even that publication.
+A Slack or Gmail event can wake a bot without starting a conversation in Kindred. Its automatic calls stay in task history. Delivering a Slack reply leaves the conversation in Slack, including when a provider returns a summary afterward. A quiet check leaves an archived conversation closed.
 
-All newly created tracked calls now use the existing inline disclosure and counted connector stack, including scheduled checks, empty results and failures. Completion updates the same receipt without duplicating it. Completion also inserts a missing receipt for a call created under the earlier behavior, retaining its original timestamp. Already completed historical calls are not backfilled.
+When the bot needs a decision, Kindred shows the approval, question or request in the bot’s chat. Inbox alerts, monitor failures and requested Slack alerts still reach the owner. If one batch needs both a Slack reply and a separate alert in Kindred, the monitor marks the report with `notify_owner`. The same permissions apply to every action.
 
-Permissions and routine notification policy are unchanged. The visibility applies to calls routed through Kindred’s Claude, Codex and native connector integrations; arbitrary external scripts are not inferred as connector calls.
+A request typed in Kindred keeps its usual inline connector cards and result, even when the bot uses Slack or Gmail. Scheduled checks also keep their usual connector cards. A scheduled Gmail review through Claude is separate from a Gmail event monitor.
 
-Validation includes a database regression for quiet routine reads against Confluence, Monday, Slack and Google Calendar, live preparing receipts and empty completed results without duplicates. Existing browser checks cover live current-call visibility, collapsed counts, expansion, approvals/errors, refresh retention, unread boundaries, light/dark and narrow layouts. No production connector actions were performed for testing. Source-only change; not deployed.
+The server identifies monitor work from the original event and carries that identity across automatic continuations. The run list and details include `monitor_origin` for these tasks. On upgrade, Kindred hides earlier automatic receipts and successful Slack delivery summaries when the corresponding delivery record exists. It keeps the underlying records, including decisions, for review.

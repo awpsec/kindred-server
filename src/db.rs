@@ -905,6 +905,7 @@ impl Db {
             "UPDATE runs SET status='awaiting_approval' WHERE id=? AND status='running'",
             [run],
         )?;
+        crate::routine_completion::reveal_monitor_chat(&c, run)?;
         if let Some(artifact) = args["artifact_id"].as_str() {
             crate::email_draft_preview::pin(&c,artifact,run,args)?;
             c.execute("UPDATE connector_artifacts SET approval_id=?,status='pending' WHERE id=? AND run_id=?",params![id,artifact,run])?;

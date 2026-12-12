@@ -170,6 +170,7 @@ impl Db {
         }
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
+        crate::routine_completion::reveal_monitor_chat(&tx, &run.id)?;
         let allowed: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM runs r JOIN chats c ON c.id=r.chat_id JOIN bots b ON b.id=r.bot_id WHERE r.id=?1 AND r.chat_id=?2 AND r.bot_id=?3 AND r.status='running' AND c.archived=0 AND COALESCE(json_extract(b.profile,'$.archived'),0)=0 AND EXISTS(SELECT 1 FROM json_each(c.members) WHERE value=r.bot_id))",params![run.id,run.chat_id,run.bot_id],|r|r.get(0))?;
         ensure!(
             allowed,

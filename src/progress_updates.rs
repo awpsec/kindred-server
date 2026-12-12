@@ -246,6 +246,9 @@ pub fn message(c:&rusqlite::Connection,seq:i64)->Result<Value> {
     let mut value=c.query_row("SELECT p.run_id,p.mode,p.phase,p.group_id,COALESCE(p.task_title,r.task_title),p.work_qualified FROM message_progress p JOIN runs r ON r.id=p.run_id WHERE p.message_seq=?",[seq],|r|Ok(json!({"run_id":r.get::<_,String>(0)?,"mode":r.get::<_,String>(1)?,"phase":r.get::<_,String>(2)?,"group_id":r.get::<_,String>(3)?,"task_title":r.get::<_,String>(4)?,"work_qualified":r.get::<_,Option<bool>>(5)?}))).optional()?.unwrap_or(Value::Null);
     if value["mode"]=="summaries" && value["phase"]=="commentary" {
         let run=value["run_id"].as_str().unwrap().to_owned();
+        if crate::routine_completion::monitor_origin(c, &run)?.is_some() {
+            return Ok(Value::Null);
+        }
         // Pagination may omit the actual anchor. Expose only its persisted identity,
         // never synthesize a task from commentary or change page rows/cursors.
         let marker:Option<Value>=c.query_row(

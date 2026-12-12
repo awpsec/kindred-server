@@ -121,6 +121,7 @@ impl Db {
         };
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
+        crate::routine_completion::reveal_monitor_chat(&tx, &run.id)?;
         ensure!(tx.execute("UPDATE runs SET status='awaiting_user' WHERE id=? AND bot_id=? AND status='running'", params![run.id,run.bot_id])? == 1, "This task is no longer running");
         tx.execute(
             "INSERT INTO user_tasks VALUES(?,?,?,?,?,?,?,?)",

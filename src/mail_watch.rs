@@ -831,6 +831,7 @@ fn health_failure(db: &Db, w: &mut Watch) -> Result<String> {
     let run = db::id();
     let chat = format!("dm-{}", w.input.bot_id);
     tx.execute("INSERT OR IGNORE INTO chats(id,name,members) SELECT ?,name,json_array(id) FROM bots WHERE id=?",params![chat,w.input.bot_id])?;
+    tx.execute("UPDATE chats SET archived=0 WHERE id=?", [&chat])?;
     tx.execute("INSERT INTO runs(id,bot_id,prompt,status,error,created,chat_id,round_id) VALUES(?,?,?,'failed',?,?,?,?)",params![run,w.input.bot_id,format!("Inbox monitor: {}",w.input.name),format!("Inbox monitoring needs attention: {}. {}",w.input.name,w.error),db::now(),chat,run])?;
     tx.execute(
         "INSERT INTO mail_runs VALUES(?,?,'health')",
@@ -886,7 +887,6 @@ pub fn queue_pending(db: &Db) -> Result<()> {
         let run = db::id();
         let chat = format!("dm-{}", w.input.bot_id);
         tx.execute("INSERT OR IGNORE INTO chats(id,name,members) SELECT ?,name,json_array(id) FROM bots WHERE id=?",params![chat,w.input.bot_id])?;
-        tx.execute("UPDATE chats SET archived=0 WHERE id=?", [&chat])?;
         tx.execute("INSERT INTO runs(id,bot_id,prompt,status,created,chat_id,round_id) VALUES(?,?,?,'queued',?,?,?)",params![run,w.input.bot_id,w.input.instructions,db::now(),chat,run])?;
         crate::commands::snapshot_routine(&tx, &run, &w.input.instructions)?;
         let context = format!(
@@ -910,13 +910,6 @@ pub fn queue_pending(db: &Db) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
-}
-pub fn for_run(db: &Db, run: &str) -> Result<bool> {
-    Ok(db.0.lock().unwrap().query_row(
-        "SELECT EXISTS(SELECT 1 FROM mail_runs WHERE run_id=? AND kind='mail')",
-        [run],
-        |r| r.get(0),
-    )?)
 }
 pub async fn worker(app: Shared) {
     loop {

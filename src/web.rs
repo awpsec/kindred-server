@@ -556,11 +556,19 @@ async fn remove_memory_archive(State(app): State<Shared>, Path((id, entry)): Pat
 struct RunQuery {
     bot_id: Option<String>,
 }
+fn presented_run(app: &Shared, run: &db::Run) -> anyhow::Result<Value> {
+    let mut value = serde_json::to_value(run)?;
+    let origin = crate::routine_completion::monitor_origin(&app.db.0.lock().unwrap(), &run.id)?;
+    if let Some(origin) = origin {
+        value["monitor_origin"] = json!(origin);
+    }
+    Ok(value)
+}
 async fn runs(State(app): State<Shared>, Query(q): Query<RunQuery>) -> Result<Json<Vec<Value>>> {
     let delegations=app.db.current_delegations()?;
     let push_targets=app.db.push_targets()?;
     let rows = app.db.runs(q.bot_id.as_deref())?.into_iter().map(|run| {
-        let mut value = serde_json::to_value(&run)?;
+        let mut value = presented_run(&app, &run)?;
         if let Some((_,target))=push_targets.iter().find(|(source,_)|source==&run.id){value["push_target_run_id"]=json!(target);}
         if let Some(delegation)=delegations.iter().find(|d|d["run_id"]==run.id){value["delegation"]=delegation.clone();}
         if !run.chat_id.is_empty() && !run.chat_id.starts_with("dm-") {
@@ -623,7 +631,9 @@ async fn activity(State(app): State<Shared>) -> Result<Json<Value>> {
         if run.status == "steered" {
             continue;
         }
-        if result.contains_key(&run.bot_id) {
+        if result.contains_key(&run.bot_id)
+            || crate::routine_completion::monitor_origin(&app.db.0.lock().unwrap(), &run.id)?.is_some()
+        {
             continue;
         }
         let events = app.db.activity_events(&run.id)?;
@@ -719,7 +729,7 @@ async fn queue(State(app): State<Shared>, Json(q): Json<Queue>) -> Result<Json<V
 }
 async fn run(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>> {
     Ok(Json(
-        json!({"run":app.db.run(&id)?,"events":app.db.events(&id)?,"approvals":app.db.run_approvals(&id)?,"attachments":app.db.attachments(&id)?}),
+        json!({"run":presented_run(&app, &app.db.run(&id)?)?,"events":app.db.events(&id)?,"approvals":app.db.run_approvals(&id)?,"attachments":app.db.attachments(&id)?}),
     ))
 }
 async fn continue_task(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>> {
@@ -2398,4 +2408,21 @@ mod font_assets_tests {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn monitor_visibility_marks_run_views_without_advertising_tool_activity() {
+    let app = crate::tests::app();
+    let bot = crate::tests::bot(&app.db, "codex");
+    let id = app.db.queue(&bot.id, "Automatic check", 0).unwrap();
+    app.db.0.lock().unwrap().execute("INSERT INTO slack_runs VALUES(?,'watch')", [&id]).unwrap();
+    app.db.claim_bot(&bot.id).unwrap().unwrap();
+    app.db.event(&id, "tool_started", json!({"tool":"codex_connector"})).unwrap();
+    let list = runs(State(app.clone()), Query(RunQuery { bot_id: None })).await.map_err(|e| e.0).unwrap().0;
+    assert_eq!(list[0]["monitor_origin"], "slack");
+    let detail = run(State(app.clone()), Path(id)).await.map_err(|e| e.0).unwrap().0;
+    assert_eq!(detail["run"]["monitor_origin"], "slack");
+    assert!(detail["events"].as_array().unwrap().iter().any(|e| e["kind"] == "tool_started"));
+    let feed = activity(State(app)).await.map_err(|e| e.0).unwrap().0;
+    assert!(feed.get(&bot.id).is_none());
 }

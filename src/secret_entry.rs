@@ -126,6 +126,7 @@ pub async fn request(app: &App, run: &Run, args: &Value) -> Result<Value> {
         let tx = c.transaction()?;
         ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM secret_requests WHERE run_id=? AND status='pending')", [&run.id], |r| r.get::<_, bool>(0))?, "A secure entry card is already waiting in this task");
         ensure!(tx.execute("UPDATE runs SET status='awaiting_user' WHERE id=? AND status='running'", [&run.id])? == 1, "This task is no longer running");
+        crate::routine_completion::reveal_monitor_chat(&tx, &run.id)?;
         tx.execute("INSERT INTO secret_requests(id,run_id,chat_id,bot_id,body,status,created) VALUES(?,?,?,?,?,'pending',?)", params![id, run.id, run.chat_id, run.bot_id, body.to_string(), db::now()])?;
         tx.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,run_id,created) VALUES(?,?,?,'secret_request',?,?)", params![run.chat_id, run.bot_id, id, run.id, db::now()])?;
         tx.execute("INSERT INTO events(run_id,kind,body,created) VALUES(?,'secret_request',?,?)", params![run.id, json!({"id":id,"title":body["title"]}).to_string(), db::now()])?;

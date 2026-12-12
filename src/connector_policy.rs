@@ -152,6 +152,35 @@ fn email_policy(
     let value:Option<String>=c.query_row("SELECT permission FROM connector_action_grants WHERE bot_id=? AND origin=? AND account_key=? AND connector_key=? AND action='email_send'",params![bot,origin,account,connector],|r|r.get(0)).optional()?;
     Ok(value.unwrap_or_else(|| "inherit".into()))
 }
+/// A Slack event may use a connected provider for context, but replies go
+/// through the monitor's own scoped Slack app. A general grant or a previous
+/// approval for a provider must not turn into permission to use it as fallback.
+pub(crate) fn guard_monitor_write(c: &Connection, run: &str, args: &Value) -> Result<()> {
+    let name = crate::connector_artifacts::tool_name(args).to_ascii_lowercase();
+    if args["origin"] == "slack-monitor"
+        || (crate::connector_artifacts::service(args) != "slack"
+            && !name.contains("slack_")
+            && !name.contains("slack.")
+            && args["connector_key"] != "slack")
+        || crate::routine_completion::monitor_origin(c, run)? != Some("slack")
+    {
+        return Ok(());
+    }
+    // Some providers supply no read-only annotation. Allow only context
+    // operations on these known Slack connections, even for Full access.
+    let method = name.rsplit("__").next().unwrap_or(&name);
+    let method = method.strip_prefix("slack.").unwrap_or(method);
+    let method = method.strip_prefix("slack_").unwrap_or(method);
+    ensure!(
+        ["read_", "list_", "search_", "get_", "fetch_", "lookup_"]
+            .iter()
+            .any(|prefix| method.starts_with(prefix))
+            || matches!(method, "conversations_history" | "conversations_replies"),
+        "Automatic Slack replies use slack_reply on the original event only. If unavailable, hold the reply until the Slack app has chat:write. Do not send through another connector."
+    );
+    Ok(())
+}
+
 pub fn approval_override(db: &Db, bot: &str, args: &Value) -> Result<Option<bool>> {
     approval_override_locked(&db.0.lock().unwrap(), bot, args)
 }
@@ -805,6 +834,47 @@ mod tests {
         let run = app.db.run(&id).unwrap();
         (app, bot, run)
     }
+    #[tokio::test]
+    async fn slack_wake_cannot_fall_back_to_provider_sends_even_with_full_access() {
+        let (app, bot, run) = fixture();
+        let codex = json!({"origin":"codex-account","connection":"Slack",
+            "account_key":"fixture","connector_key":"app:slack",
+            "tool_name":"slack.slack_send_message","arguments":{"text":"Welcome"}});
+        let claude = json!({"origin":"claude-account","connection":"claude.ai Slack",
+            "tool_name":"mcp__claude_ai_Slack__slack_send_message","input":{"text":"Welcome"}});
+        let kindred = json!({"origin":"kindred","toolkit":"slack",
+            "tool_slug":"SLACK_SEND_MESSAGE","arguments":{"text":"Welcome"}});
+        assert!(!runtime::tool_specs_for_run(&app, &bot, &run)
+            .iter().any(|v| v["name"] == "slack_reply"));
+        {
+            let c = app.db.0.lock().unwrap();
+            c.execute("UPDATE bots SET approval_mode='full' WHERE id=?", [&bot.id]).unwrap();
+            for call in [&codex, &claude, &kindred] {
+                guard_monitor_write(&c, &run.id, call).unwrap();
+            }
+            c.execute("INSERT INTO routine_runs VALUES(?,'slack:w',0)", [&run.id]).unwrap();
+            crate::routine_completion::register(&c, &run.id, &run.id).unwrap();
+            c.execute("INSERT INTO slack_runs VALUES(?,'w')", [&run.id]).unwrap();
+            for call in [&codex, &claude, &kindred] {
+                assert!(guard_monitor_write(&c, &run.id, call).is_err());
+            }
+            // A verified read for context and an unrelated service stay available.
+            let mut read = codex.clone();
+            read["tool_name"] = json!("slack.slack_read_channel");
+            guard_monitor_write(&c, &run.id, &read).unwrap();
+            guard_monitor_write(&c, &run.id, &json!({"connection":"Gmail","tool_name":"gmail.send"})).unwrap();
+            guard_monitor_write(&c, &run.id, &json!({"origin":"slack-monitor","connection":"Slack","tool_name":"slack_reply"})).unwrap();
+        }
+        let mut call = codex;
+        let id = crate::connector_artifacts::create(&app.db, &run, &call).unwrap();
+        call["artifact_id"] = json!(id);
+        let error = crate::connector_artifacts::review(&app, &bot, &run, "codex_connector", &mut call, false)
+            .await.unwrap_err();
+        assert!(error.to_string().contains("slack_reply"));
+        let c = app.db.0.lock().unwrap();
+        assert_eq!(crate::connector_artifacts::record(&c, &id).unwrap()["status"], "denied");
+    }
+
     fn shared(app: &App) {
         app.db.save_setting("composio",&json!({"user_id":"fixture","configs":{},"accounts":{
             "gmail":{"id":"kindred-gmail-1","name":"Work","toolkit":"gmail","auth_config_id":"fixture","permission":"ask","status":"ACTIVE","checked_at":0,"scopes":[]},

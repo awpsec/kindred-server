@@ -28,6 +28,52 @@ pub fn root(c: &Connection, run: &str) -> Result<Option<String>> {
     )
     .optional()?)
 }
+/// Provenance follows scheduled recoveries and command continuations. A
+/// connector used in a normal conversation never makes it a monitor turn.
+pub fn monitor_origin(c: &Connection, run: &str) -> Result<Option<&'static str>> {
+    let mut stmt = c.prepare_cached(
+        "WITH source(id) AS (SELECT COALESCE((SELECT root_run_id FROM routine_execution WHERE run_id=?1),?1))
+         SELECT EXISTS(SELECT 1 FROM slack_runs WHERE run_id=source.id),
+                EXISTS(SELECT 1 FROM mail_runs WHERE run_id=source.id AND kind='mail')
+         FROM source",
+    )?;
+    Ok(stmt.query_row([run], |row| {
+        Ok(if row.get::<_, bool>(0)? {
+            Some("slack")
+        } else if row.get::<_, bool>(1)? {
+            Some("mail")
+        } else {
+            None
+        })
+    })?)
+}
+
+/// Only actual owner-facing messages or requests should reopen an archived DM.
+pub fn reveal_monitor_chat(c: &Connection, run: &str) -> Result<()> {
+    if monitor_origin(c, run)?.is_some() {
+        c.execute(
+            "UPDATE chats SET archived=0 WHERE archived=1
+             AND id=(SELECT chat_id FROM runs WHERE id=? AND chat_id='dm-'||bot_id)",
+            [run],
+        )?;
+    }
+    Ok(())
+}
+
+/// Hide the recap of a delivered Slack reply. Leave the outcome, provider
+/// events, approval receipts and recovery checks intact for the task history.
+pub fn slack_recap(c: &Connection, run: &str) -> Result<bool> {
+    if monitor_origin(c, run)? != Some("slack") || owner_alert(c, run)? {
+        return Ok(false);
+    }
+    if !crate::slack_watch::replied(c, run)?
+        && !crate::connector_artifacts::slack_message_sent(c, run)?
+    {
+        return Ok(false);
+    }
+    can_finish_quietly(c, run)
+}
+
 pub fn register(c: &Connection, run: &str, original: &str) -> Result<()> {
     ensure!(c.query_row("SELECT EXISTS(SELECT 1 FROM runs a JOIN runs b ON b.id=?2 JOIN routine_runs x ON x.run_id=a.id JOIN routine_runs y ON y.run_id=b.id WHERE a.id=?1 AND a.bot_id=b.bot_id AND a.chat_id=b.chat_id AND x.routine_id=y.routine_id)",params![run,original],|r|r.get::<_,bool>(0))?,"Scheduled execution identity changed");
     if let Some(old) = root(c, run)? {
@@ -118,14 +164,27 @@ pub fn record_note(c: &Connection, run: &str, args: &Value) -> Result<()> {
     Ok(())
 }
 
+fn owner_alert(c: &Connection, run: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND kind='slack_owner_alert')",
+        [run], |r| r.get(0),
+    )?)
+}
+
 pub fn complete(c: &Connection, run: &str, args: &Value) -> Result<Value> {
     ensure!(
         args.as_object()
-            .is_some_and(|v| v.keys().all(|k| matches!(k.as_str(), "outcome" | "report" | "note"))),
+            .is_some_and(|v| v.keys().all(|k| matches!(k.as_str(), "outcome" | "report" | "note" | "notify_owner"))),
         "Use outcome, report and an optional internal note for routine completion"
     );
     let internal_note = note(args)?;
     let outcome = args["outcome"].as_str().unwrap_or("");
+    let alert = args["notify_owner"] == true;
+    if let Some(flag) = args.get("notify_owner") {
+        ensure!(flag.is_boolean() && (!alert || outcome == "report")
+            && monitor_origin(c, run)? == Some("slack"),
+            "notify_owner is reserved for a separate Kindred alert from a Slack monitor");
+    }
     ensure!(internal_note.is_none() || outcome == "quiet", "Internal notes belong to quiet outcomes; reports already retain their result");
     ensure!(
         matches!(outcome, "quiet" | "report" | "error"),
@@ -172,12 +231,16 @@ pub fn complete(c: &Connection, run: &str, args: &Value) -> Result<Value> {
         .optional()?;
     if let Some(ref previous) = previous {
         ensure!(
-            previous == &(outcome.into(), report.into()),
+            previous == &(outcome.into(), report.into()) && owner_alert(c, run)? == alert,
             "Routine completion was already recorded differently"
         );
     }
     if outcome == "quiet" { record_note(c,run,args)?; }
     if previous.is_none() {
+        if alert {
+            c.execute("INSERT INTO events(run_id,kind,body,created) VALUES(?,'slack_owner_alert','{}',?)",
+                params![run,crate::db::now()])?;
+        }
         c.execute(
             "INSERT INTO routine_completion VALUES(?,?,?)",
             params![run, outcome, report],

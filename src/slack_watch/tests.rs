@@ -168,6 +168,7 @@ fn own_messages_edits_deletes_wrong_accounts_and_replaced_connections_do_not_wak
 fn bot_identity_ignores_its_own_bot_messages() {
     let (app, mut a, _) = setup();
     a.bot_id = "B123".into();
+    a.scopes.push("chat:write".into());
     let mut e = event(&a, "203.1", "C123", "channel", "self");
     e["event"]["user"] = Value::Null;
     e["event"]["bot_id"] = json!("B123");
@@ -175,6 +176,10 @@ fn bot_identity_ignores_its_own_bot_messages() {
     assert_eq!(ingest(&app.db, &a, &e).unwrap(), 0);
     e["event"]["bot_id"] = json!("B456");
     assert_eq!(ingest(&app.db, &a, &e).unwrap(), 1);
+    let mut app_post = event(&a, "203.2", "C123", "channel", "automated");
+    app_post["event"]["app_id"] = json!("A234");
+    assert_eq!(ingest(&app.db, &a, &app_post).unwrap(), 1);
+    assert_eq!(count(&app.db, "slack_reply_targets"), 0);
 }
 #[tokio::test]
 async fn pause_removal_and_owner_checks_preserve_running_history() {
@@ -418,11 +423,16 @@ fn tools_are_available_on_all_providers_without_bloating_unconnected_workspaces(
         }
         let id = app.db.queue(&bot.id, "Monitor all messages in #urgent-requests, mentions across all channels, and all DMs to Helpdesk. Preserve existing rules and help with actual requests. Stay quiet when there is nothing to do.", 0).unwrap();
         let run = app.db.run(&id).unwrap();
+        // Check the actual provider request budget. The full tool definitions
+        // above are resolved on demand by tool_describe.
+        let advertised = crate::tool_catalog::advertised(&app, &bot, &run);
+        assert!(advertised.iter().any(|tool| tool["name"] == "tool_describe"
+            && tool["description"].as_str().unwrap().contains("slack_monitor_setup")));
         crate::instructions::build(
             &app,
             &bot,
             &run,
-            &tools,
+            &advertised,
             Some(if provider == "codex" { 128000 } else { 32768 }),
         )
         .unwrap();

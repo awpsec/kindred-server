@@ -244,6 +244,30 @@ pub fn record(c: &Connection, id: &str) -> Result<Value> {
     ));
     Ok(value)
 }
+/// Older monitor turns sent through a provider or connected app. Only a
+/// completed Slack post counts, never a read, draft, pending or failed send.
+pub(crate) fn slack_message_sent(c: &Connection, run: &str) -> Result<bool> {
+    let mut q = c.prepare(
+        "SELECT json_extract(body,'$.tool') FROM connector_artifacts
+         WHERE (run_id=?1 OR run_id IN (SELECT run_id FROM routine_execution
+             WHERE root_run_id=(SELECT root_run_id FROM routine_execution WHERE run_id=?1)))
+           AND status='completed' AND json_extract(body,'$.connector')='slack'
+           AND COALESCE(json_extract(body,'$.read_only'),0)=0",
+    )?;
+    for tool in q.query_map([run], |r| r.get::<_, Option<String>>(0))? {
+        let Some(tool) = tool? else { continue };
+        let action = tool.rsplit("__").next().unwrap_or("").to_ascii_lowercase();
+        if matches!(
+            action.strip_prefix("slack.").unwrap_or(&action).replace(['_', '.'], "").as_str(),
+            "sendmessage" | "slacksendmessage" | "postmessage" | "slackpostmessage"
+                | "chatpostmessage" | "slackchatpostmessage"
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn create(db: &Db, run: &Run, args: &Value) -> Result<String> {
     ensure!(input(args).is_object(), "Invalid connector inputs");
     ensure!(
@@ -257,7 +281,9 @@ pub fn create(db: &Db, run: &Run, args: &Value) -> Result<String> {
     crate::progress_updates::qualify(&tx,&run.id,"Use connected service")?;
     let progress_message_seq:i64=tx.query_row("SELECT CASE WHEN mode='summaries' AND phase='commentary' AND COALESCE(work_qualified,1)=1 THEN message_seq ELSE 0 END FROM message_progress WHERE run_id=? ORDER BY message_seq DESC LIMIT 1",[&run.id],|r|r.get(0)).optional()?.unwrap_or(0);
     tx.execute("INSERT INTO connector_artifacts(id,run_id,chat_id,bot_id,body,status,created,progress_message_seq) VALUES(?,?,?,?,?,'preparing',?,?)",params![id,run.id,run.chat_id,run.bot_id,body.to_string(),db::now(),progress_message_seq])?;
-    {
+    // Monitor activity stays in the audit trail. request_approval inserts
+    // its own visible card if this operation actually needs an owner decision.
+    if crate::routine_completion::monitor_origin(&tx, &run.id)?.is_none() {
         // A send of a remote draft the bot has not read yet is bounced back to
         // the bot by review(); keep that placeholder out of the chat so only the
         // card for the loaded draft appears.
@@ -279,6 +305,11 @@ pub async fn review(
         .as_str()
         .context("Connector card missing")?
         .to_owned();
+    let route = crate::connector_policy::guard_monitor_write(&app.db.0.lock().unwrap(), &run.id, args);
+    if let Err(error) = route {
+        set_status(&app.db, &id, "denied")?;
+        return Err(error);
+    }
     if email_send(args) && crate::email_draft_preview::reference(input(args)).is_some() {
         let card=record(&app.db.0.lock().unwrap(),&id)?;
         if card["remote_draft_preview"] != true {
@@ -328,6 +359,7 @@ pub fn dispatch(db: &Db, run: &Run, args: &Value) -> Result<()> {
         .as_str()
         .context("Connector card missing")?;
     let c = db.0.lock().unwrap();
+    crate::connector_policy::guard_monitor_write(&c, &run.id, args)?;
     let initiative = crate::initiative::is_run(&c, &run.id)?;
     if initiative {
         ensure!(crate::initiative::active(&c, &run.id)?, "Initiative was turned off or stopped, or its commitment or source changed. This action was not executed.");
@@ -621,8 +653,11 @@ pub fn complete(db: &Db, id: &str, result: &Value, failed: bool) -> Result<()> {
             extract(result, &mut records, 0);
         }
     }
-    // Also publish receipts for calls created by an older server before upgrade.
-    tx.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,run_id,created) SELECT ?,?,?,'connector_artifact',?,? WHERE NOT EXISTS(SELECT 1 FROM chat_messages WHERE kind='connector_artifact' AND body=?)",params![value["chat_id"].as_str(),value["bot_id"].as_str(),id,value["run_id"].as_str(),value["created"].as_i64().unwrap_or_else(db::now),id])?;
+    let run = value["run_id"].as_str().context("Missing connector run")?;
+    if crate::routine_completion::monitor_origin(&tx, run)?.is_none() {
+        // Also publish receipts for calls created by an older server before upgrade.
+        tx.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,run_id,created) SELECT ?,?,?,'connector_artifact',?,? WHERE NOT EXISTS(SELECT 1 FROM chat_messages WHERE kind='connector_artifact' AND body=?)",params![value["chat_id"].as_str(),value["bot_id"].as_str(),id,value["run_id"].as_str(),value["created"].as_i64().unwrap_or_else(db::now),id])?;
+    }
     if crate::initiative::is_run(&tx, value["run_id"].as_str().unwrap_or(""))? {
         tx.execute("UPDATE chat_messages SET suppressed=1 WHERE kind='connector_artifact' AND body=?",[id])?;
     }

@@ -761,3 +761,130 @@ fn historical_placeholder_repair_keeps_original_receipts_and_ordinary_chat() {
     drop(c);
     assert_eq!(results(&app,&ordinary)[0]["text"],"placeholder");
 }
+
+#[test]
+fn monitor_visibility_keeps_passive_calls_private_but_preserves_review() {
+    for origin in ["slack", "mail"] {
+        let app = tests::app();
+        let bot = tests::bot(&app.db, "codex");
+        let id = scheduled(&app, &bot);
+        let run = app.db.claim_bot(&bot.id).unwrap().unwrap();
+        {
+            let c = app.db.0.lock().unwrap();
+            let sql = if origin == "slack" {
+                "INSERT INTO slack_runs VALUES(?,'fixture')"
+            } else {
+                "INSERT INTO mail_runs VALUES(?,'fixture','mail')"
+            };
+            c.execute(sql, [&id]).unwrap();
+            c.execute("UPDATE chats SET archived=1 WHERE id=?", [&run.chat_id]).unwrap();
+            assert_eq!(policy::monitor_origin(&c, &id).unwrap(), Some(origin));
+        }
+        let mut args = json!({"toolkit":"gmail","tool_slug":"get_message","input":{},"read_only":true});
+        let calls = || app.db.chat_messages(&run.chat_id).unwrap().into_iter()
+            .filter(|m| m["kind"] == "connector_artifact").collect::<Vec<_>>();
+        let read = crate::connector_artifacts::create(&app.db, &run, &args).unwrap();
+        assert!(calls().is_empty());
+        crate::connector_artifacts::complete(&app.db, &read, &json!({}), false).unwrap();
+        assert!(calls().is_empty());
+        assert!(app.db.chat(&run.chat_id).unwrap().archived);
+        assert_eq!(crate::connector_artifacts::record(&app.db.0.lock().unwrap(), &read).unwrap()["status"], "completed");
+
+        let review = crate::connector_artifacts::create(&app.db, &run, &args).unwrap();
+        args["artifact_id"] = json!(review);
+        app.db.request_approval(&id, "connector_execute", &args).unwrap();
+        assert!(!app.db.chat(&run.chat_id).unwrap().archived);
+        assert_eq!(calls().len(), 1);
+        assert_eq!(calls()[0]["connector_artifact"]["status"], "pending");
+        crate::chats::repair_projection(&app.db.0.lock().unwrap()).unwrap();
+        assert_eq!(calls().len(), 1);
+    }
+}
+
+#[test]
+fn monitor_visibility_repairs_only_confirmed_slack_delivery_on_recovery() {
+    let app = tests::app();
+    let bot = tests::bot(&app.db, "codex");
+    let id = scheduled(&app, &bot);
+    {
+        let c = app.db.0.lock().unwrap();
+        c.execute("INSERT INTO slack_runs VALUES(?,'fixture')", [&id]).unwrap();
+        c.execute("INSERT INTO connector_artifacts(id,run_id,chat_id,bot_id,body,status,created)
+                   SELECT 'post',id,chat_id,bot_id,?,'completed',created FROM runs WHERE id=?",
+                  rusqlite::params![json!({"connector":"slack","tool":"slack.slack_send_message"}).to_string(), id]).unwrap();
+        c.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,run_id,created)
+                   SELECT chat_id,bot_id,'post','connector_artifact',id,created FROM runs WHERE id=?", [&id]).unwrap();
+    }
+    finish(&app, &id, "failed", "", "Unrelated failure remains visible");
+    assert_eq!(results(&app, &id).len(), 1);
+    let next = app.db.continue_task(&id).unwrap();
+    let chat = app.db.run(&id).unwrap().chat_id;
+    assert_eq!(policy::monitor_origin(&app.db.0.lock().unwrap(), &next).unwrap(), Some("slack"));
+    let cursor = app.db.notifications(None).unwrap()["cursor"].as_i64().unwrap();
+    finish(&app, &next, "completed", "SLACKRECAP confirmed", "");
+    assert!(results(&app, &next).is_empty());
+    assert_eq!(app.db.notifications(Some(cursor)).unwrap()["items"], json!([]));
+    {
+        let c = app.db.0.lock().unwrap();
+        c.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,run_id,created)
+                   SELECT chat_id,bot_id,output,'result',id,created FROM runs WHERE id=?", [&next]).unwrap();
+        for _ in 0..2 {
+            crate::chats::repair_projection(&c).unwrap();
+        }
+        assert_eq!(crate::message_search::local(&c, "SLACKRECAP").unwrap()["matches"], json!([]));
+    }
+    assert!(app.db.chat_messages(&chat).unwrap().iter().all(|m| m["kind"] != "connector_artifact"));
+    assert!(results(&app, &next).is_empty());
+    assert_eq!(results(&app, &id).len(), 1);
+    assert_eq!(app.db.run(&next).unwrap().output, "SLACKRECAP confirmed");
+}
+
+#[test]
+fn monitor_visibility_preserves_separate_requested_alert_after_slack_delivery() {
+    let app = tests::app();
+    let bot = tests::bot(&app.db, "codex");
+    let id = scheduled(&app, &bot);
+    let alert = json!({"outcome":"report","notify_owner":true,"report":"A decision is needed today"});
+    {
+        let c = app.db.0.lock().unwrap();
+        assert!(policy::complete(&c, &id, &alert).is_err());
+        c.execute("INSERT INTO slack_runs VALUES(?,'fixture')", [&id]).unwrap();
+        c.execute("INSERT INTO connector_artifacts(id,run_id,chat_id,bot_id,body,status,created)
+                   SELECT 'reply',id,chat_id,bot_id,?,'completed',created FROM runs WHERE id=?",
+                  rusqlite::params![json!({"connector":"slack","tool":"slack.slack_send_message"}).to_string(), id]).unwrap();
+        policy::complete(&c, &id, &alert).unwrap();
+        policy::complete(&c, &id, &alert).unwrap();
+        assert!(!policy::slack_recap(&c, &id).unwrap());
+    }
+    finish(&app, &id, "completed", "", "");
+    crate::chats::repair_projection(&app.db.0.lock().unwrap()).unwrap();
+    assert_eq!(results(&app, &id).len(), 1);
+    assert_eq!(app.db.notifications(Some(0)).unwrap()["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn monitor_visibility_preserves_alerts_direct_sends_and_health_failures() {
+    let app = tests::app();
+    let bot = tests::bot(&app.db, "codex");
+    for (origin, action) in [("direct", "slack_send_message"), ("slack", "slack.slack_send_message_draft"), ("mail", "slack_send_message")] {
+        let id = if origin == "direct" { app.db.queue(&bot.id, "Send a Slack message", 0).unwrap() } else { scheduled(&app, &bot) };
+        {
+            let c = app.db.0.lock().unwrap();
+            if origin == "slack" {
+                c.execute("INSERT INTO slack_runs VALUES(?,'fixture')", [&id]).unwrap();
+            } else if origin == "mail" {
+                c.execute("INSERT INTO mail_runs VALUES(?,'fixture','mail')", [&id]).unwrap();
+            }
+            c.execute("INSERT INTO connector_artifacts(id,run_id,chat_id,bot_id,body,status,created)
+                       SELECT id,id,chat_id,bot_id,?,'completed',created FROM runs WHERE id=?",
+                      rusqlite::params![json!({"connector":"slack","tool":action}).to_string(), id]).unwrap();
+        }
+        finish(&app, &id, "completed", "A reply needs your attention", "");
+        assert_eq!(results(&app, &id).len(), 1);
+    }
+    let health = app.db.queue(&bot.id, "Monitor health", 0).unwrap();
+    app.db.0.lock().unwrap().execute("INSERT INTO mail_runs VALUES(?,'fixture','health')", [&health]).unwrap();
+    assert_eq!(policy::monitor_origin(&app.db.0.lock().unwrap(), &health).unwrap(), None);
+    finish(&app, &health, "failed", "", "Reconnect your inbox");
+    assert_eq!(results(&app, &health).len(), 1);
+}

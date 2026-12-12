@@ -129,10 +129,44 @@ pub fn repair_projection(c: &Connection) -> Result<()> {
     c.execute_batch("UPDATE chat_messages SET suppressed=1 WHERE kind='assistant' AND (EXISTS(SELECT 1 FROM routine_runs rr WHERE rr.run_id=chat_messages.run_id) OR EXISTS(SELECT 1 FROM initiative_runs i WHERE i.run_id=chat_messages.run_id) OR EXISTS(SELECT 1 FROM events e WHERE e.run_id=chat_messages.run_id AND e.kind='initiative_background'));
       UPDATE chat_messages SET suppressed=1 WHERE kind='result' AND EXISTS(SELECT 1 FROM runs r WHERE r.id=chat_messages.run_id AND r.status='completed' AND r.error='' AND (trim(chat_messages.body)='' OR EXISTS(SELECT 1 FROM routine_runs rr WHERE rr.run_id=r.id AND rr.quiet=1) OR EXISTS(SELECT 1 FROM events e WHERE e.run_id=r.id AND e.kind='initiative_quiet') OR EXISTS(SELECT 1 FROM events e WHERE e.run_id=r.id AND e.kind IN ('question_wait','process_wait'))));
       UPDATE chat_messages SET suppressed=1 WHERE kind='assistant' AND source_event_seq=(SELECT max(e.seq) FROM events e WHERE e.run_id=chat_messages.run_id AND e.kind='assistant') AND EXISTS(SELECT 1 FROM chat_messages result JOIN runs r ON r.id=result.run_id WHERE result.run_id=chat_messages.run_id AND result.kind='result' AND result.suppressed=0 AND r.status='completed' AND r.error='' AND trim(result.body,char(9)||char(10)||char(13)||' ')=trim(chat_messages.body,char(9)||char(10)||char(13)||' '));")?;
+    repair_monitor_messages(c)?;
     crate::quiet_output::repair(c)?;
     crate::task_recovery::repair_legacy(c)?;
     Ok(())
 }
+
+// Earlier versions published automatic calls and Slack delivery confirmations
+// to the DM. Retain the original rows, references, approvals and audit trail.
+fn repair_monitor_messages(c: &Connection) -> Result<()> {
+    let tx = c.unchecked_transaction()?;
+    tx.execute_batch(
+        "WITH monitors(id) AS (
+            SELECT run_id FROM slack_runs UNION ALL SELECT run_id FROM mail_runs WHERE kind='mail'
+         )
+         UPDATE chat_messages AS m SET suppressed=1
+         WHERE m.suppressed=0 AND (m.kind='task_progress' OR
+           (m.kind='connector_artifact' AND EXISTS (
+               SELECT 1 FROM connector_artifacts a WHERE a.id=m.body AND a.run_id=m.run_id
+                 AND a.approval_id='' AND a.status='completed')))
+         AND COALESCE((SELECT root_run_id FROM routine_execution WHERE run_id=m.run_id),m.run_id)
+             IN (SELECT id FROM monitors);",
+    )?;
+    let rows = tx.prepare(
+        "SELECT m.seq,m.run_id FROM chat_messages m JOIN runs r ON r.id=m.run_id
+         WHERE m.kind='result' AND m.suppressed=0 AND r.status='completed' AND r.error=''
+           AND COALESCE((SELECT root_run_id FROM routine_execution WHERE run_id=m.run_id),m.run_id)
+               IN (SELECT run_id FROM slack_runs)",
+    )?.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (seq, run) in rows {
+        if crate::routine_completion::slack_recap(&tx, &run)? {
+            tx.execute("UPDATE chat_messages SET suppressed=1 WHERE seq=?", [seq])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn insert_run(
     c: &Connection,
     chat: &Chat,
@@ -860,7 +894,8 @@ impl Db {
         let output = replacement.unwrap_or(&done.output);
         let silent = !publish || (done.status == "completed"
             && done.error.is_empty()
-            && (deferred || quiet || (output.trim().is_empty() && !has_attachments)));
+            && (deferred || quiet || (output.trim().is_empty() && !has_attachments)
+                || crate::routine_completion::slack_recap(&tx, &run.id)?));
         if silent {
             tx.execute(
                 "UPDATE chat_messages SET suppressed=1 WHERE run_id=? AND kind='result'",
@@ -891,6 +926,7 @@ impl Db {
             format!("{}: {}", done.status, done.error)
         };
         if !silent && exists == 0 {
+            crate::routine_completion::reveal_monitor_chat(&tx, &run.id)?;
             // A failed inline follow-up can return the verified parent reply
             // after newer progress has appeared. Promote that existing final
             // reply rather than append a second copy below the follow-up.

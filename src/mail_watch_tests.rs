@@ -321,6 +321,12 @@ async fn custom_setup_answer_preserves_real_weekly_schedule() {
 #[tokio::test]
 async fn empty_checks_do_not_run_ai_new_mail_deduplicates_and_busy_bot_batches() {
     let (app, bot, s, server) = setup().await;
+    let chat = format!("dm-{}", bot.id);
+    app.db.0.lock().unwrap().execute(
+        "INSERT INTO chats(id,name,members,archived) VALUES(?,?,json_array(?),1)
+         ON CONFLICT(id) DO UPDATE SET archived=1",
+        rusqlite::params![chat, bot.name, bot.id],
+    ).unwrap();
     let v = save_watch(&app, input(&bot)).await.unwrap();
     assert_eq!(v["status"], "fast");
     let mut w = watches(&app.db).unwrap().remove(0);
@@ -359,6 +365,7 @@ async fn empty_checks_do_not_run_ai_new_mail_deduplicates_and_busy_bot_batches()
         .unwrap();
     app.db.event(&run.id, "run_finished", json!({})).unwrap();
     app.db.chat_complete(&run).unwrap();
+    assert!(app.db.chat(&chat).unwrap().archived);
     assert!(
         app.db.notifications(Some(0)).unwrap()["items"]
             .as_array()
@@ -376,6 +383,7 @@ async fn empty_checks_do_not_run_ai_new_mail_deduplicates_and_busy_bot_batches()
         .unwrap();
     app.db.event(&next.id, "run_finished", json!({})).unwrap();
     app.db.chat_complete(&next).unwrap();
+    assert!(!app.db.chat(&chat).unwrap().archived);
     assert_eq!(
         app.db.notifications(Some(0)).unwrap()["items"]
             .as_array()
