@@ -208,6 +208,9 @@ async fn peer(mode: &str, log: &std::path::Path) -> Rpc {
     let script = r#"
 import sys,json
 mode,log=sys.argv[1:]; reads=0
+github=mode=='verified-github'
+app_id,app_name=('app-github','GitHub') if github else ('app-mail','Gmail')
+verified_tool='github.fetch' if github else ('gmail.send_email' if mode=='verified-email' else 'gmail.get_profile')
 def send(v): print(json.dumps(v),flush=True)
 for line in sys.stdin:
  v=json.loads(line); m=v.get('method'); p=v.get('params',{})
@@ -223,14 +226,14 @@ for line in sys.stdin:
  elif m=='config/read':
   assert p.get('cwd')=='/workspace'
   result={'config':{'apps':{'_default':{'default_tools_approval_mode':'prompt'}}} if mode=='verified-policy' else {}}
- elif m=='configRequirements/read': result={'requirements':{'allowedLoginMethods':['chatgpt'],'allowedApprovalPolicies':None,'allowedApprovalsReviewers':None,'application':None}}
+ elif m=='configRequirements/read': result={'requirements':{'allowedLoginMethods':['chatgpt'],'allowLocal':True,'allowedApprovalPolicies':None,'allowedApprovalsReviewers':None,'application':None}}
  elif m=='app/list':
   send({'id':v['id'],'error':{'code':-32000,'message':'failed to list apps: Request failed with status 403 Forbidden: <html><script>window._cf_chl_opt={secret:"fixture-challenge-token"}</script></html>'}});continue
  elif m=='app/installed':
   assert p['forceRefresh'] and p['threadId']=='aux'
   if mode=='installed-error':
    send({'id':v['id'],'error':{'code':-32000,'message':'Request failed with status 403 Forbidden: <html><script>window._cf_chl_opt={secret:"fixture-challenge-token"}</script></html>'}});continue
-  result={'apps':[{'id':'app-mail','runtimeName':'Gmail runtime','enabled':mode!='disabled','callable':not(mode=='uninstalled' and reads>=3)}]}
+  result={'apps':[{'id':app_id,'runtimeName':app_name+' runtime','enabled':mode!='disabled','callable':not(mode=='uninstalled' and reads>=3)}]}
   if mode=='empty':result['apps']=[]
   if mode=='many':result['apps']=[{'id':'app-'+str(n),'runtimeName':'App '+str(n),'enabled':True,'callable':True} for n in range(101)]
   if mode=='duplicate':result['apps']*=2
@@ -240,18 +243,19 @@ for line in sys.stdin:
   result={'data':[{'name':'codex_apps','authStatus':'oAuth','runtimeStatus':'connected','tools':{'send_email':{'name':'send_email','inputSchema':schema,'annotations':{'readOnlyHint':False}}}}],'nextCursor':None}
   if mode=='cursor': result['nextCursor']='same'
   if mode.startswith('verified'):
-   name='send_email' if mode=='verified-email' else 'get_profile'
-   result['data'][0]['tools']={'gmail.'+name:{'name':'gmail.'+name,'inputSchema':schema if name=='send_email' else {'type':'object','properties':{}},'annotations':{'readOnlyHint':name!='send_email'},'_meta':{'connector_id':'app-mail','link_id':'link-new' if mode=='verified-relink' and reads>=3 else 'link-primary'}}}
+   if github: schema={'type':'object','properties':{'url':{'type':'string'}},'required':['url']}
+   elif mode!='verified-email': schema={'type':'object','properties':{}}
+   result['data'][0]['tools']={verified_tool:{'name':verified_tool,'inputSchema':schema,'annotations':{'readOnlyHint':mode!='verified-email'},'_meta':{'connector_id':app_id,'link_id':'link-new' if mode=='verified-relink' and reads>=3 else 'link-primary'}}}
  elif m=='app/read':
   assert 0<len(p['appIds'])<=100 and p['includeTools']
   if mode=='metadata-error':
    send({'id':v['id'],'error':{'code':-32000,'message':'Request failed with status 403 Forbidden: <html><script>window._cf_chl_opt={secret:"fixture-challenge-token"}</script></html>'}});continue
-  result={'apps':[{'id':'app-mail','name':'Gmail','toolSummaries':[{'name':'send_email','isEnabled':True,'isReadOnly':False}]}],'missingAppIds':[]}
-  if mode.startswith('verified'):result['apps'][0]['toolSummaries']=[{'name':'send_email' if mode=='verified-email' else 'get_profile','isEnabled':True,'isReadOnly':mode!='verified-email'}]
+  result={'apps':[{'id':app_id,'name':app_name,'toolSummaries':[{'name':'send_email','isEnabled':True,'isReadOnly':False}]}],'missingAppIds':[]}
+  if mode.startswith('verified'):result['apps'][0]['toolSummaries']=[{'name':verified_tool.split('.')[1],'isEnabled':True,'isReadOnly':mode!='verified-email'}]
   if mode=='missing':result={'apps':[],'missingAppIds':p['appIds']}
   if mode=='ambiguous': result['apps'].append({'id':'another-app','toolSummaries':[{'name':'send_email','isEnabled':True}]})
  elif m=='mcpServer/tool/call':
-  assert p['threadId']=='aux' and p['server']=='codex_apps' and p['tool']==('gmail.send_email' if mode=='verified-email' else 'gmail.get_profile' if mode.startswith('verified') else 'send_email')
+  assert p['threadId']=='aux' and p['server']=='codex_apps' and p['tool']==(verified_tool if mode.startswith('verified') else 'send_email')
   if mode in ('challenge','verified-challenge'):
    send({'id':'native-approval','method':'item/tool/requestUserInput','params':{'questions':[]}}); continue
   if mode=='disconnect': break
@@ -619,6 +623,44 @@ async fn verified_codex_calls_follow_full_access_but_preserve_review_boundaries(
 }
 
 #[tokio::test]
+async fn github_fetch_inherits_full_access_when_codex_reports_default_local_sessions() {
+    let app = crate::tests::app();
+    let mut bot = crate::tests::bot(&app.db, "codex");
+    bot.approval_mode = "full".into();
+    app.db.save_bot(&bot).unwrap();
+    app.db
+        .queue(&bot.id, "Read synthetic repository files", 0)
+        .unwrap();
+    let run = app.db.claim_bot(&bot.id).unwrap().unwrap();
+    let log = std::env::temp_dir().join(format!("kindred-codex-{}.jsonl", crate::db::id()));
+    let mut rpc = peer("verified-github", &log).await;
+    let mut input = args();
+    input["app_id"] = json!("app-github");
+    input["tool_name"] = json!("github.fetch");
+    for file in ["README.md", "LICENSE"] {
+        input["arguments"] =
+            json!({"url":format!("https://github.com/example/fixture/blob/main/{file}")});
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_rpc(&app, &bot, &run, &input, &mut rpc),
+        )
+        .await
+        .expect("a verified GitHub read should proceed without waiting for approval")
+        .unwrap();
+        assert_eq!(result["failed"], false);
+    }
+    assert!(app.db.run_approvals(&run.id).unwrap().is_empty());
+    assert_eq!(
+        frames(&log)
+            .iter()
+            .filter(|v| v["method"] == "mcpServer/tool/call")
+            .count(),
+        2
+    );
+    std::fs::remove_file(log).unwrap();
+}
+
+#[tokio::test]
 async fn codex_large_read_returns_every_message_without_calling_the_provider_again() {
     let app = crate::tests::app();
     let mut bot = crate::tests::bot(&app.db, "codex");
@@ -652,14 +694,19 @@ async fn codex_large_read_returns_every_message_without_calling_the_provider_aga
 }
 
 #[test]
-fn codex_chatgpt_login_requirement_does_not_force_connector_review() {
+fn codex_default_login_and_local_sessions_do_not_force_connector_review() {
     let config = json!({"config":{"apps":null,"approval_policy":null,"approvals_reviewer":null}});
-    let requirements = json!({"requirements":{
+    let mut requirements = json!({"requirements":{
         "allowedLoginMethods":["chatgpt"], "allowedApprovalPolicies":null,
         "allowedApprovalsReviewers":null, "application":null, "network":null
     }});
     assert!(provider_default_policy(Some(&config), Some(&requirements)));
+    requirements["requirements"]["allowLocal"] = json!(true);
+    assert!(provider_default_policy(Some(&config), Some(&requirements)));
     for (field, value) in [
+        ("allowLocal", json!(false)),
+        ("allowLocal", json!("true")),
+        ("allowLocal", json!(1)),
         ("allowedApprovalPolicies", json!(["on-request"])),
         ("allowedApprovalsReviewers", json!(["user"])),
         ("application", json!({"some_policy":true})),
