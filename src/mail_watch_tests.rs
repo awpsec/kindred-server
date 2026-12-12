@@ -30,6 +30,15 @@ async fn provider(State(s): State<Arc<Fixture>>, req: axum::extract::Request) ->
         json!({"expiration":((db::now()+7*86400)*1000).to_string(),"historyId":"100"})
     } else if endpoint.ends_with("/messages") {
         json!({"messages":[{"id":"recovered","threadId":"recovered-thread"}]})
+    } else if endpoint.ends_with("/messages/abc123") || endpoint.ends_with("/messages/def456") {
+        // Simulate a mismatched proxy response for the second receipt.
+        json!({
+            "id":"abc123","threadId":"thread-abc123","labelIds":["INBOX"],
+            "payload":{
+                "mimeType":"text/plain","headers":[{"name":"Subject","value":"Customer feedback"}],
+                "body":{"data":"UGxlYXNlIHJldmlldyB0aGlzLg"}
+            }
+        })
     } else {
         assert!(endpoint.ends_with("/history"));
         if *s.expired.lock().unwrap() {
@@ -315,6 +324,90 @@ async fn custom_setup_answer_preserves_real_weekly_schedule() {
     assert_eq!(rows[0]["schedule"], schedule);
     assert_eq!(rows[0]["trigger"], "schedule");
     assert!(watches(&app.db).unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn composio_reads_only_messages_assigned_to_a_live_inbox_run() {
+    let (app, bot, s, server) = setup().await;
+    save_watch(&app, input(&bot)).await.unwrap();
+    let mut w = watches(&app.db).unwrap().remove(0);
+    *s.history.lock().unwrap() = mail(&["abc123", "def456"], "101");
+    sync(&app, &mut w).await.unwrap();
+    queue_pending(&app.db).unwrap();
+    let run = app.db.claim_bot(&bot.id).unwrap().unwrap();
+
+    // Even mail for this watch is out of scope if it arrived after assignment.
+    *s.history.lock().unwrap() = mail(&["later"], "102");
+    sync(&app, &mut w).await.unwrap();
+    queue_pending(&app.db).unwrap();
+    let before = s.requests.lock().unwrap().len();
+    assert!(read_message(&app, &run, "later").await.is_err());
+    assert!(read_message(&app, &run, "unknown").await.is_err());
+
+    let response = crate::runtime::call_tool(
+        &app,
+        &bot,
+        &run,
+        "inbox_message_read",
+        json!({"message_id":"abc123"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["failed"], false, "{response}");
+    let mut data: Value = serde_json::from_str(response["text"].as_str().unwrap()).unwrap();
+    if let Some(text) = data["tool_result"]["text"].as_str() {
+        data = serde_json::from_str(text).unwrap();
+    }
+    assert_eq!(data["message_id"], "abc123");
+    assert_eq!(data["thread_id"], "thread-abc123");
+    assert_eq!(data["headers"][0]["value"], "Customer feedback");
+    assert_eq!(data["text"].as_str().unwrap().trim(), "Please review this.");
+
+    let err = read_message(&app, &run, "def456").await.unwrap_err();
+    assert_eq!(err.to_string(), "Gmail did not return the requested message");
+    app.db.finish(&run.id, "completed", "", "").unwrap();
+    assert!(read_message(&app, &run, "abc123").await.is_err());
+
+    let requests = s.requests.lock().unwrap();
+    assert_eq!(requests.len(), before + 2);
+    for (request, id) in requests[before..].iter().zip(["abc123", "def456"]) {
+        assert_eq!(
+            request,
+            &json!({
+                "method":"GET","connected_account_id":"ca_mail",
+                "endpoint":format!("https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}"),
+                "parameters":[{"name":"format","value":"full","in":"query"}]
+            })
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn composio_monitor_rejects_non_message_paths_and_writes() {
+    let (app, _, s, server) = setup().await;
+    for (method, path, body) in [
+        (Method::GET, "labels", None),
+        (Method::GET, "messages/", None),
+        (Method::GET, "messages/send", None),
+        (Method::GET, "messages/import", None),
+        (Method::GET, "messages/insert", None),
+        (Method::GET, "messages/batchModify", None),
+        (Method::GET, "messages/batchDelete", None),
+        (Method::GET, "messages/abc123/modify", None),
+        (Method::GET, "messages/abc123?format=raw", None),
+        (Method::GET, "messages/../profile", None),
+        (Method::GET, "messages/abc123", Some(json!({}))),
+        (Method::POST, "messages/abc123", None),
+        (Method::DELETE, "messages/abc123", None),
+    ] {
+        let err = composio::gmail_request(&app, "ca_mail", method, path, vec![], body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Unsupported inbox-monitor request", "{path}");
+    }
+    assert!(s.requests.lock().unwrap().is_empty());
     server.abort();
 }
 

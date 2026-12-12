@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value,json};
 use rusqlite::{params,OptionalExtension};
 use axum::{Json,extract::{State,Path}};
-pub fn view(app:&App,bot:Option<&str>)->Result<Value>{Ok(json!({"connections":crate::mail_watch::monitor_accounts(app)?,"items":crate::mail_watch::watches(&app.db)?.into_iter().filter(|w|bot.is_none_or(|id|w.input.bot_id==id)).collect::<Vec<_>>(),"setup":"Connections → Gmail. Gmail monitoring works with every bot provider. Its read-only event authorization is separate from Claude/ChatGPT chat connectors; unchanged checks use no AI."}))}
+pub fn view(app:&App,bot:Option<&str>)->Result<Value>{Ok(json!({"connections":crate::mail_watch::monitor_accounts(app,bot)?,"items":crate::mail_watch::watches(&app.db)?.into_iter().filter(|w|bot.is_none_or(|id|w.input.bot_id==id)).collect::<Vec<_>>(),"setup":"Connections → Gmail. Google and Kindred Gmail accounts work with every bot. Codex bots can also use their linked Gmail mailboxes with automatic read access. Unchanged checks use no AI."}))}
 fn result(app:&App,run:&Run,id:&str)->Result<Value>{
  let q=app.db.question(id)?;
  let instruction=if q.status=="pending"{"Wait for the Gmail connection card. Finish quietly; the server resumes this task after the user connects or chooses Not now. Never request credentials in chat."}else if q.status=="dismissed" || q.selected==Some(1){"Setup was deferred or dismissed. Finish quietly; do not reopen it."}else if q.continuation_run_id==run.id{"Use the exact verified account in the answer. Inspect inbox_monitors_list, preserve existing settings and create the requested monitor with inbox_monitor_save. The connection itself created no monitor or email-send permission."}else{"This setup already has an answer. Only the assigned continuation should act. Inspect saved monitoring before reporting status."};
@@ -19,7 +19,7 @@ pub fn setup(app:&App,run:&Run,args:&Value)->Result<Value>{
  if let Some(id)=prior{return result(app,run,&id)}
  let account=args["account_id"].as_str().unwrap_or("");let name=args["account_name"].as_str().unwrap_or("");
  ensure!(name.len()<=80 && !name.chars().any(char::is_control),"Keep the Gmail account name within 80 characters");
- let accounts=crate::mail_watch::monitor_accounts(app)?;
+ let accounts=crate::mail_watch::monitor_accounts(app,Some(&run.bot_id))?;
  if accounts.iter().any(|a|a["status"]=="connected" && (account.is_empty()||a["id"]==account) && (name.is_empty()||a["name"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(name))||a["email"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(name)))){
   return Ok(json!({"text":json!({"status":"ready","monitoring":view(app,Some(&run.bot_id))?,"instruction":"Use the exact requested mailbox; ask if ambiguous. Inspect inbox_monitors_list and preserve existing settings. Save requested event monitoring with inbox_monitor_save; normal approval applies. Use the user's alert criteria. New mail wakes the assigned bot; unchanged checks use no AI. Do not create a recurring model polling task unless specifically requested. Report actual saved health; setup is not evidence of a delivered event."}).to_string()}));
  }
@@ -39,10 +39,14 @@ async fn complete_inner(app:&App,id:&str,account:&str)->Result<Value>{
  let card:Value=serde_json::from_str(&body)?;
  ensure!(card["toolkit"]=="gmail_events" && card["bot_id"]==q.bot_id,"Not a Gmail monitoring setup card");
  if let Some(expected)=card["account_id"].as_str().filter(|s|!s.is_empty()){ensure!(account==expected,"Choose the requested Gmail account");}
- let selected=crate::mail_watch::monitor_accounts(app)?.into_iter().find(|a|a["id"]==account&&a["status"]=="connected").context("Finish connecting Gmail before continuing")?;
+ let selected=crate::mail_watch::monitor_accounts(app,Some(&q.bot_id))?.into_iter().find(|a|a["id"]==account&&a["status"]=="connected").context("Finish connecting Gmail before continuing")?;
  // Verify Google identity now, not merely a browser's success message.
- let profile=crate::mail_watch::account_request(app,account,reqwest::Method::GET,"profile",vec![],None).await?;
- let email=profile["emailAddress"].as_str().filter(|s|s.contains('@')).context("Gmail did not identify the mailbox")?;
+ let email=if crate::codex_connectors::gmail::is_account(account) {
+  crate::codex_connectors::gmail::profile(app,&q.bot_id,account).await?
+ } else {
+  let profile=crate::mail_watch::account_request(app,account,reqwest::Method::GET,"profile",vec![],None).await?;
+  profile["emailAddress"].as_str().filter(|s|s.contains('@')).context("Gmail did not identify the mailbox")?.to_owned()
+ };
  if let Some(expected)=selected["email"].as_str(){ensure!(email.eq_ignore_ascii_case(expected),"Connected Gmail identity changed");}
  let answer=app.db.answer_question(id,Answer{selected:None,custom:Some(format!("Verified Gmail monitoring account_id={account}, mailbox={email}. Continue the original request with this exact account. Preserve existing monitor settings. No monitor or email-send permission was created by connecting."))})?;
  Ok(json!({"status":"connected","continuation_run_id":answer.continuation_run_id}))

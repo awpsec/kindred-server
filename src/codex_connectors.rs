@@ -10,6 +10,8 @@ use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod gmail;
+
 fn fingerprint(account: &Value) -> Result<String> {
     ensure!(
         account["type"] == "chatgpt"
@@ -305,6 +307,10 @@ async fn inventory(rpc: &mut Rpc, thread: &str) -> Result<Value> {
     Ok(json!({"account_key":account_key,"connections":rows,"warning":warning}))
 }
 pub async fn refresh(app: &App, slot: &str) -> Result<Value> {
+    // Keep the brief empty catalogue during refresh out of running Gmail checks.
+    crate::vm_maintenance::available(&app.db)?;
+    let mut mail = app.codex_mail.lock().await;
+    mail.remove(slot);
     // A failed refresh must not leave a stale inventory advertised as callable.
     crate::connector_policy::clear_catalogue_slot(&app.db, "codex-account",slot)?;
     let mut rpc = Rpc::connect(&app.config.vm,slot).await?;

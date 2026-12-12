@@ -242,6 +242,7 @@ pub fn app() -> Shared {
         profile_portal: Default::default(),
         migration_barrier: tokio::sync::RwLock::new(()),
             mail_lock: Mutex::new(()),
+            codex_mail: Default::default(),
         slack_lock: Mutex::new(()),
         config: Config::default(),
         db: Db::open(":memory:").unwrap(),

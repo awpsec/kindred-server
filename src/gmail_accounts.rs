@@ -102,8 +102,18 @@ pub fn callback_response(result:Result<()>)->Response {
  (status,[("cache-control","no-store"),("referrer-policy","no-referrer")],Html(format!("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Kindred Gmail</title><main><h1>Kindred</h1><p>{message}</p></main>"))).into_response()
 }
 pub async fn callback(State(app):State<Shared>,Query(v):Query<Callback>)->Response {callback_response(complete(&app,v).await)}
-fn allowed(method:&reqwest::Method,path:&str)->bool {
- (*method==reqwest::Method::GET && (matches!(path,"profile"|"history"|"messages"|"labels") || path.strip_prefix("messages/").is_some_and(|s|!s.is_empty() && !matches!(s,"send"|"import"|"insert"|"batchDelete"|"batchModify") && s.bytes().all(|b|b.is_ascii_alphanumeric())))) || (*method==reqwest::Method::POST && path=="watch")
+pub(crate) fn message_path_id(path: &str) -> Option<&str> {
+    path.strip_prefix("messages/").filter(|id| {
+        !id.is_empty()
+            && !matches!(*id, "send" | "import" | "insert" | "batchDelete" | "batchModify")
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+fn allowed(method: &reqwest::Method, path: &str) -> bool {
+    (*method == reqwest::Method::GET
+        && (matches!(path, "profile" | "history" | "messages" | "labels")
+            || message_path_id(path).is_some()))
+        || (*method == reqwest::Method::POST && path == "watch")
 }
 async fn read_api(access:&str,method:reqwest::Method,path:&str,query:Vec<(&str,String)>,body:Option<Value>,base:&str)->Result<Value>{
  ensure!(allowed(&method,path),"Gmail monitoring supports read-only change detection");

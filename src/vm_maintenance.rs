@@ -204,6 +204,7 @@ pub fn request(db: &Db) -> Result<State> {
 pub struct Leases {
     _screens: Vec<OwnedMutexGuard<()>>,
     _integrations: OwnedMutexGuard<()>,
+    _codex_mail: OwnedMutexGuard<crate::codex_connectors::gmail::Sessions>,
 }
 pub fn leases(app: &App) -> Result<Leases> {
     let integrations = app.integrations.clone().try_lock_owned()?;
@@ -211,7 +212,11 @@ pub fn leases(app: &App) -> Result<Leases> {
     for slot in 1..=32 {
         screens.push(app.screen_lock(slot).try_lock_owned()?);
     }
+    // Do not restart the guest during a Gmail check or reuse its old RPC afterwards.
+    let mut mail = app.codex_mail.clone().try_lock_owned()?;
+    mail.clear();
     Ok(Leases {
+        _codex_mail: mail,
         _screens: screens,
         _integrations: integrations,
     })

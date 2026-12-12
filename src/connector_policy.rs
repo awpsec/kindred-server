@@ -101,7 +101,7 @@ fn source(c: &Connection, bot: &str) -> Result<String> {
 fn bot_slot(c: &Connection, bot: &str) -> Result<String> {
     Ok(c.query_row("SELECT coalesce(json_extract(profile,'$.provider_account_id'),'') FROM bots WHERE id=?",[bot],|r|r.get(0))?)
 }
-fn permission(
+pub(crate) fn permission(
     c: &Connection,
     bot: &str,
     origin: &str,

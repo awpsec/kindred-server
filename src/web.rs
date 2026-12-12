@@ -1315,6 +1315,9 @@ async fn codex(State(app): State<Shared>, Path(action): Path<String>, Query(quer
         return Ok(Json(crate::codex_connectors::refresh(&app,slot).await?));
     }
     if matches!(action.as_str(), "login" | "logout") {
+        crate::vm_maintenance::available(&app.db)?;
+        let mut mail = app.codex_mail.lock().await;
+        mail.remove(slot);
         crate::harness_context::connection_changed(&app.db,"codex",slot)?;
         crate::connector_policy::clear_catalogue_slot(&app.db, "codex-account",slot)?;
     }

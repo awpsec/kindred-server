@@ -192,11 +192,12 @@ pub(crate) async fn gmail_request(
     query: Vec<(&str, String)>,
     body: Option<Value>,
 ) -> Result<Value> {
+    let message_id = crate::gmail_accounts::message_path_id(path);
     ensure!(
         matches!(
             (method.as_str(), path),
             ("GET", "profile" | "history" | "messages") | ("POST", "watch")
-        ),
+        ) || (method == Method::GET && body.is_none() && message_id.is_some()),
         "Unsupported inbox-monitor request"
     );
     let _guard = app.integrations.lock().await;
@@ -240,6 +241,12 @@ pub(crate) async fn gmail_request(
         (200..300).contains(&status),
         "Gmail monitor request failed (HTTP {status}). Check the connection, permissions and Google Cloud setup"
     );
+    if let Some(id) = message_id {
+        ensure!(
+            v["data"]["id"].as_str() == Some(id),
+            "Gmail did not return the requested message"
+        );
+    }
     Ok(v["data"].clone())
 }
 pub struct Client {
