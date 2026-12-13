@@ -105,7 +105,7 @@ pub fn record(c: &rusqlite::Connection, id: &str) -> Result<Value> {
     Ok(v)
 }
 
-fn finish(db: &Db, id: &str, from: &str, to: &str) -> Result<bool> {
+pub(crate) fn finish(db: &Db, id: &str, from: &str, to: &str) -> Result<bool> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction()?;
     let run: Option<String> = tx.query_row("SELECT run_id FROM secret_requests WHERE id=? AND status=?", params![id, from], |r| r.get(0)).optional()?;
@@ -117,21 +117,34 @@ fn finish(db: &Db, id: &str, from: &str, to: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// The bot's tool call: shows the card and waits for the person.
-pub async fn request(app: &App, run: &Run, args: &Value) -> Result<Value> {
-    let body = validate(args)?;
-    let id = db::id();
+// Reuse the same pending-card lifecycle for owner-only browser and phone
+// actions. Only display metadata belongs in these rows.
+pub(crate) fn begin(app: &App, run: &Run, id: &str, body: &Value) -> Result<()> {
+    let destination = format!("dm-{}", run.bot_id);
     {
         let mut c = app.db.0.lock().unwrap();
         let tx = c.transaction()?;
         ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM secret_requests WHERE run_id=? AND status='pending')", [&run.id], |r| r.get::<_, bool>(0))?, "A secure entry card is already waiting in this task");
-        ensure!(tx.execute("UPDATE runs SET status='awaiting_user' WHERE id=? AND status='running'", [&run.id])? == 1, "This task is no longer running");
+        if body["interaction"]=="device_link" {
+            ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM secret_requests WHERE (status='pending' OR run_id=?) AND json_extract(body,'$.interaction')='device_link')", [&run.id], |r|r.get::<_,bool>(0))?, "This VM already has a pending sign-in or this task's sign-in has ended. Do not repeat it.");
+        }
+        ensure!(tx.execute("UPDATE runs SET status='awaiting_user' WHERE id=? AND bot_id=? AND status='running'", params![run.id,run.bot_id])? == 1, "This task is no longer running");
         crate::routine_completion::reveal_monitor_chat(&tx, &run.id)?;
-        tx.execute("INSERT INTO secret_requests(id,run_id,chat_id,bot_id,body,status,created) VALUES(?,?,?,?,?,'pending',?)", params![id, run.id, run.chat_id, run.bot_id, body.to_string(), db::now()])?;
-        tx.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,run_id,created) VALUES(?,?,?,'secret_request',?,?)", params![run.chat_id, run.bot_id, id, run.id, db::now()])?;
+        tx.execute("INSERT OR IGNORE INTO chats(id,name,members) SELECT ?1,name,json_array(id) FROM bots WHERE id=?2",params![destination,run.bot_id])?;
+        ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM chats WHERE id=? AND archived=0 AND bot_only=0)", [&destination], |r|r.get::<_,bool>(0))?, "Open the private conversation with this bot first");
+        tx.execute("INSERT INTO secret_requests(id,run_id,chat_id,bot_id,body,status,created) VALUES(?,?,?,?,?,'pending',?)", params![id, run.id, destination, run.bot_id, body.to_string(), db::now()])?;
+        tx.execute("INSERT INTO chat_messages(chat_id,sender,body,kind,run_id,created) VALUES(?,?,?,'secret_request',?,?)", params![destination, run.bot_id, id, run.id, db::now()])?;
         tx.execute("INSERT INTO events(run_id,kind,body,created) VALUES(?,'secret_request',?,?)", params![run.id, json!({"id":id,"title":body["title"]}).to_string(), db::now()])?;
         tx.commit()?;
     }
+    Ok(())
+}
+
+/// The bot's tool call: shows the card and waits for the person.
+pub async fn request(app: &App, run: &Run, args: &Value) -> Result<Value> {
+    let body = validate(args)?;
+    let id = db::id();
+    begin(app,run,&id,&body)?;
     let started = Instant::now();
     loop {
         if let Some(answer) = STORE.lock().unwrap().answers.remove(&id) {
@@ -144,7 +157,8 @@ pub async fn request(app: &App, run: &Run, args: &Value) -> Result<Value> {
         let status = app.db.0.lock().unwrap().query_row("SELECT status FROM secret_requests WHERE id=?", [&id], |r| r.get::<_, String>(0))?;
         match status.as_str() {
             "declined" => return Ok(json!({"failed":true,"text":"The person declined to enter this. Nothing was provided. Do not ask again for the same value unless they ask you to; continue without it or explain what is blocked."})),
-            "pending" => {}
+            // The answer is published just after the DB transaction commits.
+            "pending" | "submitted" => {}
             other => bail!("This secure entry is no longer waiting ({other}). Nothing was provided."),
         }
         if app.db.cancelled(&run.id) {
@@ -166,6 +180,9 @@ pub async fn request(app: &App, run: &Run, args: &Value) -> Result<Value> {
 /// The person's answer. Values go to memory only; nothing here may echo them.
 pub fn submit(app: &App, id: &str, input: &Value) -> Result<Value> {
     let card = record(&app.db.0.lock().unwrap(), id).context("This secure entry was not found")?;
+    if card.get("interaction").is_some() {
+        return crate::sign_in::respond(app, id, &card, input);
+    }
     if input["action"] == "decline" {
         if card["status"] == "declined" { return Ok(card); }
         ensure!(finish(&app.db, id, "pending", "declined")?, "This secure entry is no longer waiting");

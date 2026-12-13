@@ -213,14 +213,14 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         (
             "request_user_action",
-            "Pause for an observed human-only blocker (CAPTCHA, push/key, payment, locked vault). Try masked autofill first; use request_secret for a needed password/key. Give authentication service/method and observed masked destination. For sms/email/authenticator codes, focus the code field: the private card types it, presses Return unless submission=automatic, and resumes. Set code_length only when observed; never put codes in arguments. Have the person close vault views before Done. Waits; then verify a fresh screenshot. Done is not proof; Skipped is incomplete.",
-            json!({"title":{"type":"string"},"instructions":{"type":"string"},"authentication":{"type":"object","properties":{"service":{"type":"string"},"method":{"type":"string","enum":["signin","sms","email","authenticator","push","security_key"]},"destination":{"type":"string"},"submission":{"type":"string","enum":["enter","automatic"]},"code_length":{"type":"integer","minimum":4,"maximum":16}},"required":["service","method"],"additionalProperties":false}}),
+            "Choose the owner's action. For a Tailscale VM login link use authentication {method:device_link,service:Tailscale}. Kindred opens the owner's browser and verifies the VM. Never provide a URL or use shell login. For phone approval use push. For a focused MFA code field use sms/email/authenticator with observed masked destination and length. Code submission presses Return unless automatic. Only use takeover for real screen blockers. Verify fresh state and continue after success.",
+            json!({"title":{"type":"string"},"instructions":{"type":"string"},"authentication":{"type":"object","properties":{"service":{"type":"string"},"method":{"type":"string","enum":["device_link","signin","sms","email","authenticator","push","security_key"]},"destination":{"type":"string"},"submission":{"type":"string","enum":["enter","automatic"]},"code_length":{"type":"integer","minimum":4,"maximum":16}},"required":["service","method"],"additionalProperties":false}}),
             vec!["title", "instructions"],
         ),
         (
             "request_secret",
-            "Secure card: password/code/API key as secret: refs for computer_type secret_ref, guest_exec secrets {ENV:ref}. fields:[{name,label,kind}]",
-            json!({"title":{"type":"string"},"reason":{"type":"string"},"fields":{"type":"array","items":{"type":"object"}}}),
+            "Private inputs only when a value is required. Opaque references for computer_type secret_ref or guest_exec secrets. Text fields are visible to you. For a sign-in link, phone approval or focused MFA code use request_user_action.",
+            json!({"title":{"type":"string"},"reason":{"type":"string"},"service":{"type":"string"},"fields":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"name":{"type":"string"},"label":{"type":"string"},"kind":{"type":"string","enum":["password","code","api_key","token","text"]}},"required":["name","label","kind"],"additionalProperties":false}}}),
             vec!["title", "fields"],
         ),
         (
@@ -812,6 +812,12 @@ pub async fn call_tool(app: &App, bot: &Bot, run: &Run, name: &str, args: Value)
     if !crate::desktop_sessions::uses_desktop(name, &args) && !crate::desktop_sessions::preserves_desktop(name) {
         app.desktop_sessions.release(&run.id);
     }
+    // Legacy clients sometimes paste a device URL into handoff instructions.
+    // Reject it before recording the tool's arguments.
+    if matches!(name,"request_user_action"|"request_secret"|"computer_open_url"|"guest_exec")
+        && args.to_string().contains(crate::sign_in::LINK_PREFIX) {
+        return Ok(tool_error_result(anyhow::anyhow!("Do not pass a private Tailscale URL. Use request_user_action with method device_link and service Tailscale.")));
+    }
     let call_id = db::id();
     app.db.event(
         &run.id,
@@ -829,6 +835,7 @@ pub async fn call_tool(app: &App, bot: &Bot, run: &Run, name: &str, args: Value)
         Ok(result) => result,
         Err(error) => tool_error_result(error),
     };
+    if name == "guest_exec" { crate::sign_in::protect_output(&mut result); }
     if let Some(object) = result.as_object_mut() { object.remove("_retryable_read"); }
     app.db.event(&run.id,"tool_result",json!({"tool":name,"call_id":call_id,"text":result["text"],"has_image":result["image"].as_str().is_some_and(|s|!s.trim().is_empty()),"failed":result["failed"] == true,"retryable_read":retryable_read,"uncertain_effect":result["uncertain_effect"],"page_action_receipt":result["page_action_receipt"],"action_applied":result["action_applied"],"observation_after_action":result["observation_after_action"],"width":result["width"],"height":result["height"],"timed_out":result["timed_out"],"stopped":result["stopped"],"exit_code":result["exit_code"],"elapsed_seconds":result["elapsed_seconds"]}))?;
     if let Some(args) = pointer_args.filter(|args| result["failed"] != true && args["target"].is_null()) {
@@ -878,6 +885,9 @@ async fn call_tool_inner(
         !app.db.turn_deferred(&run.id)?,
         "This turn is waiting for a saved choice or background command. No further tools may run; end the turn."
     );
+    if let Some(auth) = crate::sign_in::owner_action(app, run, name, &args)? {
+        return crate::sign_in::request(app, bot, run, &auth).await;
+    }
     if name == "computer_browser_task" {
         return crate::browser_use::call(app, bot, run, args).await;
     }

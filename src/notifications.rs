@@ -79,6 +79,9 @@ impl Db {
         let status: Option<String> = if let Some(sql)=sql { c.query_row(sql,rusqlite::params![id,run_id],|r|r.get(0)).optional()? } else {None};
         if kind=="question" {
             if let Some(destination)=c.query_row("SELECT NULLIF(delivery_chat_id,'') FROM questions WHERE id=? AND run_id=?",rusqlite::params![id,run_id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten(){chat_id=destination;}
+        } else if kind=="secret_request" {
+            let Some(destination)=c.query_row("SELECT chat_id FROM secret_requests WHERE id=? AND run_id=?",rusqlite::params![id,run_id],|r|r.get(0)).optional()? else {return Ok(json!({"unavailable":true}));};
+            chat_id=destination;
         } else if matches!(kind.as_str(),"user_action"|"approval") {
             let hidden: bool = c.query_row("SELECT COALESCE((SELECT bot_only OR archived FROM chats WHERE id=?),1)",[&chat_id],|r|r.get(0))?;
             if hidden {chat_id=format!("dm-{bot_id}");}
@@ -113,6 +116,11 @@ impl Db {
             if kind=="question" {
                 let event:Value=serde_json::from_str(&event)?;
                 if let Some(id)=event["id"].as_str(){chat_id=c.query_row("SELECT COALESCE(NULLIF(delivery_chat_id,''),chat_id) FROM questions WHERE id=?",[id],|r|r.get(0))?;}
+            }
+            if kind=="secret_request" {
+                let body:Value=serde_json::from_str(&event)?;
+                let Some(destination)=c.query_row("SELECT chat_id FROM secret_requests WHERE id=? AND run_id=?",rusqlite::params![body["id"].as_str().unwrap_or(""),run_id],|r|r.get(0)).optional()? else { continue; };
+                chat_id=destination;
             }
             if matches!(kind.as_str(),"user_action"|"approval") && c.query_row("SELECT COALESCE((SELECT bot_only OR archived FROM chats WHERE id=?),1)",[&chat_id],|r|r.get::<_,bool>(0))? {chat_id=format!("dm-{bot_id}");}
             if kind=="run_finished" && status=="completed" && c.query_row("SELECT COALESCE((SELECT bot_only FROM chats WHERE id=?),0)",[&chat_id],|r|r.get::<_,bool>(0))? {continue;}
@@ -172,7 +180,7 @@ impl Db {
                 let id = event["id"].as_str().unwrap_or("");
                 let sql = match kind.as_str() {
                     "question" => "SELECT question FROM questions WHERE id=? AND status='pending'",
-                    "secret_request" => "SELECT 'Secure entry: '||json_extract(body,'$.title') FROM secret_requests WHERE id=? AND status='pending'",
+                    "secret_request" => "SELECT CASE WHEN json_extract(body,'$.interaction') IS NULL THEN 'Secure entry: ' ELSE '' END||json_extract(body,'$.title') FROM secret_requests WHERE id=? AND status='pending'",
                     "user_action" => {
                         "SELECT title||': '||instructions FROM user_tasks WHERE id=? AND status='pending'"
                     }

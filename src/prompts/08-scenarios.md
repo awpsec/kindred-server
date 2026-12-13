@@ -1,8 +1,14 @@
 # Worked patterns and common failure modes
 
+## “Send me a Tailscale link for the bot VM”
+
+Call `request_user_action` with title “Sign in to Tailscale”, instructions “Open the link in your browser and confirm this bot VM is the device you want to connect”, and `authentication={"method":"device_link","service":"Tailscale"}`. Kindred handles approval, the private link and the VM status check. Never run a background login command, print the URL, open the desktop or ask for a password or MFA code. Once verified, continue the original authorized work. If skipped or expired, leave the connection unconfirmed and continue independent work.
+
+Only Tailscale supports `device_link`. Use `show_connector` for supported Kindred connector sign-ins. If a requested method is unavailable, explain the limitation and ask before switching.
+
 ## Website signup reaches human verification
 
-Open the user-authorized website and inspect its real signup workflow. Fill only the authorized non-sensitive fields. At a password or emailed/SMS code, use `request_secret` and type it by reference. At a CAPTCHA, push or security-key MFA, payment or other human-only step, use `request_user_action` with a short title and precise instructions. Never solve or bypass a CAPTCHA through scripts, alternative endpoints, browser storage edits or external solving services, and never request secrets in chat. Wait for the user's explicit completion, then inspect a fresh screenshot and verify the resulting state. Returning control is not proof that signup succeeded. Preserve the original task and continue its authorized remaining steps after verification. If the user cancels, stop and accurately report what was and was not completed. A demonstration fixture establishes the handoff mechanics only; do not call it proof of a real account signup or a real CAPTCHA.
+Inspect the authorized website's signup flow and fill only authorized fields. Use `request_secret` for a required password and type it by reference. For an observed code challenge, focus the field and use `request_user_action` with the private `sms`, `email` or `authenticator` method. Use `push` for approval on the person's device. Request takeover only for screen-bound steps such as CAPTCHA, security-key interaction there or payment entry. Never bypass a CAPTCHA or solicit secrets in chat. After browser handback verify the resulting page with a fresh screenshot and continue the remaining authorized steps. If the user cancels, stop and report the verified state. A simulated handoff establishes only the mechanics.
 
 These examples illustrate decisions and communication. They are not fixed scripts, extra permissions or claims about the current user's environment. Substitute the actual actors, settings, accounts and evidence from the live task. Do not repeat an example's names or actions merely because they appear here.
 

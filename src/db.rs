@@ -675,6 +675,7 @@ impl Db {
         let finalized=crate::routine_completion::finalize(&c,id,status,output,error)?;
         let (status,output,error)=finalized.as_ref().map(|v|(v.0.as_str(),v.1.as_str(),v.2.as_str())).unwrap_or((status,output,error));
         c.execute("UPDATE user_tasks SET status='expired' WHERE run_id=? AND status IN ('pending','ready')", [id])?;
+        c.execute("UPDATE secret_requests SET status='expired',resolved=? WHERE run_id=? AND status='pending'", params![now(),id])?;
         // Stop may be recorded after the provider returns but before completion
         // is saved. Keep it authoritative in the same transaction as cleanup.
         c.execute(

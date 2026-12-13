@@ -227,7 +227,10 @@ pub fn validate_authentication(auth: &Value) -> Result<()> {
     ensure!(auth.as_object().unwrap().keys().all(|k| ["service", "method", "destination", "submission", "code_length"].contains(&k.as_str())), "Unsupported authentication detail");
     let service = auth["service"].as_str().unwrap_or("");
     ensure!(!service.trim().is_empty() && service.len() <= 120 && !service.chars().any(char::is_control), "Name the sign-in service");
-    ensure!(matches!(auth["method"].as_str(), Some("sms" | "email" | "authenticator" | "push" | "security_key" | "signin")), "Unsupported verification method");
+    ensure!(matches!(auth["method"].as_str(), Some("device_link" | "sms" | "email" | "authenticator" | "push" | "security_key" | "signin")), "Unsupported verification method");
+    if auth["method"]=="device_link" {
+        ensure!(crate::sign_in::device(auth) && auth.as_object().unwrap().len()==2, "Use just method device_link and service Tailscale. Kindred gets the link from the VM.");
+    }
     if let Some(length) = auth.get("code_length") {
         ensure!(length.as_u64().is_some_and(|n| (4..=16).contains(&n)), "Code length must be an integer from 4 to 16");
     }

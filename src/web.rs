@@ -1734,6 +1734,9 @@ async fn enter_user_task_code(State(app): State<Shared>, Path(id): Path<String>,
 }
 // Values pass straight to memory; neither errors nor responses repeat them.
 async fn secret_request_action(State(app): State<Shared>, Path(id): Path<String>, Json(v): Json<Value>) -> Result<Json<Value>> {
+    if v["action"]=="open" {
+        return Ok(Json(crate::sign_in::open(&app,&id,&v).await?));
+    }
     Ok(Json(crate::secret_entry::submit(&app, &id, &v)?))
 }
 async fn complete_user_task(
