@@ -55,6 +55,7 @@ mod account_management;
 mod network_settings;
 
 pub struct Profiles {
+    server_id: crate::connection_routes::ServerId,
     network: Mutex<Option<network_settings::Controller>>,
     self_ref: std::sync::OnceLock<std::sync::Weak<Profiles>>,
     config: Config,
@@ -150,6 +151,7 @@ impl Profiles {
         let push_platforms = push.platforms();
         let network=network_settings::Controller::from_env()?;
         let portal = Arc::new(Self {
+            server_id: crate::connection_routes::ServerId::registry(&registry)?,
             network: Mutex::new(network),
             self_ref: Default::default(),
             config,
@@ -449,6 +451,7 @@ pub fn router(portal: Portal) -> Router {
         .fallback(dispatch)
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(axum::middleware::from_fn(web::headers))
+        .layer(axum::Extension(portal.server_id))
         .with_state(portal)
 }
 async fn gmail_oauth(State(p):State<Portal>, axum::extract::Query(v):axum::extract::Query<crate::gmail_accounts::Callback>)->Response {

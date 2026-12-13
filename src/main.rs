@@ -43,6 +43,7 @@ mod command_jobs;
 mod commands;
 mod composio;
 mod config;
+mod connection_routes;
 mod connections;
 mod connector_artifacts;
 mod connector_edits;

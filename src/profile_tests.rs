@@ -1691,3 +1691,31 @@ async fn complete_migration_routes_are_origin_checked_and_profile_scoped() {
     assert!(migration_request(State(f.p.clone()),headers,Json(json!({"action":"cancel","id":id}))).await.is_err());
     assert_eq!(f.request("POST","/identity/migration",token,json!({"action":"cancel","id":id})).await.0,200);
 }
+
+#[tokio::test]
+async fn connection_routes_share_a_public_health_id_across_profiles_and_restarts() {
+    let mut f = Fixture::new(false);
+    let health = router(f.p.clone())
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let id = health.headers()["x-kindred-server-id"].to_str().unwrap();
+    let parsed = uuid::Uuid::parse_str(id).unwrap();
+    assert_eq!(parsed.get_version_num(), 4);
+    // Reopen the persisted registry before creating any profile workspaces.
+    f.p = Profiles::open(f.p.config.clone(), None, false).unwrap();
+    let path = "/api/connection-routes";
+    let (status, rejected) = f.request("GET", path, "", Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(rejected.get("addresses").is_none());
+    for name in ["routes-owner", "routes-member"] {
+        let user = f.register(name).await;
+        let token = user["token"].as_str().unwrap();
+        let (status, inventory) = f.request("GET", path, token, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{inventory}");
+        assert_eq!(inventory["origin"], f.p.config.public_url);
+        assert_eq!(inventory["server_id"], id);
+        assert!(inventory["addresses"].is_array());
+    }
+}

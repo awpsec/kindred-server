@@ -88,6 +88,10 @@ Tailscale Serve can use a chosen HTTPS port; the restricted list 443/8443/10000
 belongs to public Funnel. See the official [Serve command reference](https://tailscale.com/docs/reference/tailscale-cli/serve)
 and [Funnel reference](https://tailscale.com/docs/reference/tailscale-cli/funnel).
 
+For a desktop that changes tailnets on a trusted LAN, see
+[optional private LAN routes](LAN_ROUTES.md). This requires an explicit host
+listener and firewall policy.
+
 ## Team server with HTTPS
 
 Point a domain at the server and allow inbound ports 80 and 443. Copy `.env.example`

@@ -1,0 +1,34 @@
+[Unit]
+Description=Kindred private LAN routes for a dedicated Tailscale Serve origin
+After=network-online.target tailscaled.service
+Wants=network-online.target
+ConditionPathExists=/etc/kindred-routes.json
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/kindred/kindred_routes.py
+Restart=on-failure
+RestartSec=10s
+DynamicUser=yes
+RuntimeDirectory=kindred-routes
+RuntimeDirectoryMode=0755
+# Keep the directory inode that Compose mounted on service restart.
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+LimitNOFILE=512
+
+[Install]
+WantedBy=multi-user.target

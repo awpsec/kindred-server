@@ -1,0 +1,9 @@
+# Optional. See docs/LAN_ROUTES.md before enabling the host service.
+services:
+  server:
+    volumes:
+      # Mount the directory so atomic updates and helper restarts remain visible.
+      - type: bind
+        source: /run/kindred-routes
+        target: /run/kindred-routes
+        read_only: true

@@ -48,6 +48,7 @@ macro_rules! require {
 pub fn router(app: Shared) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/connection-routes", get(crate::connection_routes::inventory))
         .route("/continuity/sources/{seq}", axum::routing::patch(crate::continuity::store::source_update))
         .route("/workspace-artifact-folders", get(crate::workspace_artifacts::folder_list).post(crate::workspace_artifacts::folder_create).patch(crate::workspace_artifacts::folder_move).delete(crate::workspace_artifacts::folder_remove))
         .route("/workspace-artifacts", get(crate::workspace_artifacts::list).post(crate::workspace_artifacts::create).layer(DefaultBodyLimit::max(crate::workspace_artifacts::REQUEST_MAX_BYTES)))
@@ -265,7 +266,7 @@ pub fn router(app: Shared) -> Router {
         .route("/takeover", post(takeover))
         .route("/codex/{action}", post(codex))
         .route_layer(middleware::from_fn_with_state(app.clone(), authenticate));
-    Router::new()
+    let router = Router::new()
         .route("/oauth/gmail/callback",get(crate::gmail_accounts::callback))
         .route(
             "/hooks/gmail/{id}",
@@ -279,7 +280,11 @@ pub fn router(app: Shared) -> Router {
         .merge(static_assets())
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn(headers))
-        .with_state(app)
+        .with_state(app.clone());
+    match app.standalone_id {
+        Some(id) => router.layer(axum::Extension(id)),
+        None => router,
+    }
 }
 async fn gmail_push(
     State(app): State<Shared>,
@@ -299,7 +304,7 @@ fn cacheable_asset(path: &str, method: &axum::http::Method, res: &Response) -> b
     if method != axum::http::Method::GET || res.status() != StatusCode::OK || res.headers().contains_key(header::CONTENT_ENCODING) {
         return false;
     }
-    if ["/api/", "/updates/", "/voice", "/vnc", "/device/", "/gmail", "/slack", "/artifacts/"].iter().any(|prefix| path.starts_with(prefix)) {
+    if path == "/health" || ["/api/", "/updates/", "/voice", "/vnc", "/device/", "/gmail", "/slack", "/artifacts/"].iter().any(|prefix| path.starts_with(prefix)) {
         return false;
     }
     let kind = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -2335,7 +2340,7 @@ fn static_assets<S: Clone + Send + Sync + 'static>() -> Router<S> {
         )
         .route("/sheet-editor.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../ui/sheet-editor.js")) }))
         .route("/sheet-calculation.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../ui/sheet-calculation.js")) }))
-        .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
+        .route("/health", get(crate::connection_routes::health))
         .route(
             "/vendor.js",
             get(|| async {

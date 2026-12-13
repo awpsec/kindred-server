@@ -21,6 +21,8 @@ pub struct App {
     pub mail_lock: Mutex<()>,
     pub codex_mail: Arc<Mutex<crate::codex_connectors::gmail::Sessions>>,
     pub slack_lock: Mutex<()>,
+    // The outer profile router supplies the installation ID for hosted accounts.
+    pub standalone_id: Option<crate::connection_routes::ServerId>,
     pub config: Config,
     pub db: Db,
     pub token: String,
@@ -46,6 +48,11 @@ impl App {
     }
     pub fn open(config: Config, token: String) -> Result<Shared> {
         let db = Db::open(&config.database)?;
+        let standalone_id = if config.profiles.enabled {
+            None
+        } else {
+            Some(crate::connection_routes::ServerId::standalone(&db.0.lock().unwrap())?)
+        };
         // Downtime while the server was offline is not observed idle time.
         crate::vm_maintenance::touch(&db.0.lock().unwrap())?;
         let app = Arc::new(Self {
@@ -59,6 +66,7 @@ impl App {
             mail_lock: Mutex::new(()),
             codex_mail: Default::default(),
             slack_lock: Mutex::new(()),
+            standalone_id,
             config,
             db,
             token,

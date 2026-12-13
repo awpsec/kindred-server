@@ -1,0 +1,6 @@
+{
+  "origin": "https://kindred.example.ts.net:9446",
+  "backend_port": 7340,
+  "interfaces": ["enp3s0"],
+  "allowed_sources": ["192.168.50.12/32"]
+}

@@ -234,6 +234,7 @@ pub fn bot(db: &Db, provider: &str) -> Bot {
 }
 pub fn app() -> Shared {
     Arc::new(App {
+        standalone_id: Some(crate::connection_routes::ServerId(uuid::Uuid::new_v4())),
         decisions: None,
         decisions_account: Default::default(),
         screen_ownerships: Default::default(),
