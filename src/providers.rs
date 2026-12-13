@@ -477,7 +477,7 @@ async fn codex_rpc(app: &App, bot: &Bot, run: &Run, rpc: &mut Rpc) -> Result<Str
                     );
                     ensure!(
                         questions.iter().all(|q| q["isSecret"] != true),
-                        "Sensitive input belongs on a secure entry card, not a chat question. Use request_secret."
+                        "Use the secure entry card for private values. For website logins use request_user_action method signin. Otherwise use request_secret. Never ask for a vault passphrase."
                     );
                     for question in questions {
                         let text = runtime::string(question, "question")?;

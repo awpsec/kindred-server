@@ -1,8 +1,8 @@
 # Browser sign-in and verification
 
-Bot browser profiles are persistent and screen-specific, both on a hosted server and in a standalone VM. Existing Chromium launches do not disable password saving. The user can accept the browser's Save password prompt; bots may use normal masked autofill for the verified service/account. Password-manager unlocking and revealed-secret screens stay with the user. Do not inspect/export credential stores. Per-screen profiles are not a security boundary against privileged tools in the shared VM or its host.
+Bot browser profiles are persistent and screen-specific, both on a hosted server and in a standalone VM. Existing Chromium launches do not disable password saving. The user can accept the browser's Save password prompt; bots may use masked browser autofill for an exact match when the owner explicitly requests it. Password-manager unlocking and revealed-secret screens stay with the user. Do not inspect/export credential stores. Per-screen profiles are not a security boundary against privileged tools in the shared VM or its host.
 
-The operating guide directs bots encountering an expired session to try the authorized saved login, then request human help rather than silently treating an inaccessible inbox as empty. Existing user-action notifications respect notification and mute preferences. This is a response to an observed login failure, not a background session-expiry detector.
+The operating guide directs bots encountering an expired session to request [private sign-in](SAVED-LOGINS.md) and report blocked access accurately. Existing user-action notifications respect notification and mute preferences. This is a response to an observed login failure, not a background session-expiry detector.
 
 `request_user_action` accepts optional `authentication` metadata:
 
@@ -18,6 +18,14 @@ Submitting a code types into the prepared field, presses Return unless automatic
 
 Validation uses backend task-boundary tests and WebKit/Chromium UI fixtures. It does not establish acceptance by any live service or encrypted password-store behavior on every guest image.
 
+## Private website sign-in
+
+The owner UI encrypts the entire saved list using AES-256-GCM with a fresh 96-bit IV per write. PBKDF2-HMAC-SHA-256 derives a non-extractable key using 600,000 iterations and a 128-bit salt. The version, profile scope and next revision are authenticated. The profile database stores only the encrypted envelope, scope and revision. Concurrent writes use compare-and-swap. Erasing the list advances the revision. Complete database backups retain encrypted entries. Portable workspace exports omit them.
+
+The authenticated owner endpoint inspects the assigned browser only for a pending `signin` handoff. It returns the HTTPS origin, whether a username is needed and a fingerprint bound to the process, tab, document and form. The user confirms the destination and account. The server checks them under the screen lease, rejects stale vault revisions and claims a durable single attempt. The guest rechecks the browser and form before dispatch. The isolated script checks password constraints on a detached field and adds the password to the native POST during form serialization. The live password field stays empty. Sites that intercept submission may need manual sign-in. A submission is never proof of a successful login.
+
+Credentials pass transiently through the trusted client, backend, guest driver and destination website. Disable request body logging at proxies. No password or secret reference is issued to the model. The bot can see the resulting website and use its signed-in account. Treat compromised hosts, privileged guest programs, untrusted extensions and malicious sites as outside this isolation boundary.
+
 ## Managed launch and recovery
 
 Guest URL opening, desktop Browser/New window and startup restoration use one launch policy. Screen 1 keeps `/home/bot/.local/share/kindred/browser`; screens 2–32 keep their existing `browser-N` directories. The policy selects the same-UID Openbox process for that exact display, checks its executable/start identity and owned live session-bus socket/private runtime directory, and refuses ambiguous or unavailable context. Existing profile directories must remain owned, private and unredirected. Refusal leaves them intact; it is not evidence that the website signed the user out.
@@ -28,7 +36,7 @@ Managed runtime maintenance stages the shared launcher and dependent desktop/sta
 
 The launch policy does not set `--password-store=basic`, replace keyrings, export credentials or migrate cookie databases. Chromium chooses its Linux password store based on the environment and can fall back when the selected store is unavailable; consistent bus access alone cannot prove that an existing encrypted store is readable. See [Chromium's Linux password-storage documentation](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/linux/password_storage.md). Existing locked/unavailable keyrings need diagnosis and the user's normal unlocking flow, not a plaintext workaround.
 
-Recovery starts with the assigned browser and observed account state. Distinguish a profile/desktop access error from an expired website login. For an observed sign-in page, verify the origin/account and try matching masked saved-login autofill once; an absent inline suggestion is not proof that no login exists. Request help for an observed locked vault, failed/missing matching login or human-only verification. Do not bypass MFA/CAPTCHA or retry a rejected sign-in indefinitely.
+Recovery starts with the assigned browser and observed account state. Distinguish a profile/desktop access error from an expired website login. For an observed login page, verify the website and request private sign-in. Keep saved-login selection and approval with the owner. Request help for an observed locked vault, failed/missing matching login or human-only verification. Do not bypass MFA/CAPTCHA or retry a rejected sign-in indefinitely.
 
 `tools/test-browser-launch.py` checks ownership/context refusal and isolation. `tools/test-browser-entrypoints.py` executes the real shell and embedded-helper entrypoints in a disposable network-none container using command captures. `tools/test-browser-persistence.cjs` uses actual headed Chromium/Openbox/DBus with isolated XDG/profile paths and a synthetic loopback server: HttpOnly persistent/session cookies, localStorage, IndexedDB and restored tabs survive normal close and a crash; another screen has none of that state. Session cookies are not converted to persistent cookies. These fixtures do not establish encrypted-keyring readability, installed guest Chromium behavior, a VM reboot, OS/package upgrade, or real Google/Venmo authentication.
 

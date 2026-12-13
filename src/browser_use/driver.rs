@@ -16,12 +16,18 @@ pub struct GuestBrowser {
 }
 impl GuestBrowser {
     pub async fn connect(app: &crate::runtime::App, bot:&str, screen: i64) -> Result<Self> {
+        Self::start(app,bot,screen,false).await
+    }
+    pub(super) async fn login(app: &crate::runtime::App, bot:&str, screen: i64) -> Result<Self> {
+        Self::start(app,bot,screen,true).await
+    }
+    async fn start(app:&crate::runtime::App, bot:&str, screen:i64, login:bool) -> Result<Self> {
         ensure!((1..=32).contains(&screen), "Invalid browser screen");
         let ownership=app.screen_ownership_lock(screen).read_owned().await;
         let identity=app.db.screen_identity(bot,screen)?;
         let config=&app.config.vm;
         let source = include_str!("../../deploy/browser-driver.py");
-        let observer = include_str!("../../deploy/browser-observer.js");
+        let observer = if login { include_str!("../../deploy/website-login.js") } else { include_str!("../../deploy/browser-observer.js") };
         let profile = if screen == 1 {
             "/home/bot/.local/share/kindred/browser".into()
         } else {
@@ -50,7 +56,7 @@ impl GuestBrowser {
             _child: child,
         };
         let hello = driver
-            .request(json!({"op":"hello","protocol":1,"observer":observer}))
+            .request(json!({"op":"hello","protocol":1,"observer":observer,"login":login}))
             .await?;
         ensure!(
             hello["protocol"] == 1,
@@ -84,7 +90,7 @@ impl GuestBrowser {
         ensure!(driver.request(json!({"op":"hello","protocol":1,"observer":include_str!("../../deploy/browser-observer.js")})).await?["protocol"]==1,"Fixture browser handshake failed");
         Ok(driver)
     }
-    async fn request(&mut self, request: Value) -> Result<Value> {
+    pub(super) async fn request(&mut self, request: Value) -> Result<Value> {
         let mut bytes = serde_json::to_vec(&request)?;
         ensure!(bytes.len() < 65536, "Browser request too large");
         bytes.push(b'\n');

@@ -100,7 +100,7 @@ When a Kindred connector needs sign-in or the user wants to connect another acco
 
 For a requested Tailscale sign-in link for the bot VM, use `request_user_action` with a short title, instructions and `authentication={"method":"device_link","service":"Tailscale"}`. Kindred provides the link privately and checks the VM's status. Leave the URL out of messages and commands. Keep the owner in their browser. Only Tailscale supports this method.
 
-Try matching saved-login autofill for ordinary browser sign-in. For approval on the owner's device use `push`. For an observed, focused MFA field use the private `sms`, `email` or `authenticator` card. These are `request_user_action` methods. Keep takeover for steps that require the VM screen and `request_secret` for values the person must supply. Let the card explain the next action once. Verify the outcome and continue the authorized work.
+For website passwords use the private sign-in card with authentication method `signin` and the observed service. For approval on the owner's device use `push`. For an observed, focused MFA field use the private `sms`, `email` or `authenticator` card. These are `request_user_action` methods. Keep takeover for steps that require the VM screen and `request_secret` for values the person must supply. Let the card explain the next action once. Verify the outcome and continue the authorized work.
 
 
 ## Native visual panels

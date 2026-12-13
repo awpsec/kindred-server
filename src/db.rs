@@ -291,6 +291,7 @@ impl Db {
         crate::workspace_import::migrate(&c)?;
         crate::user_tasks::migrate(&c)?;
         crate::secret_entry::migrate(&c)?;
+        crate::login_vault::migrate(&c)?;
         crate::screen_control::migrate(&c)?;
         crate::vm_maintenance::migrate(&c)?;
         crate::questions::migrate(&c)?;

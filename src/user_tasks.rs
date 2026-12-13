@@ -146,6 +146,8 @@ impl Db {
         tx.commit()?;
         Ok(task)
     }
+    // MFA codes and website sign-ins share the same durable one-shot marker.
+    // A task's method is immutable. A failed delivery may have reached the site.
     pub fn reserve_code_entry(&self, task: &UserTask) -> Result<()> {
         let c = self.0.lock().unwrap();
         ensure!(c.execute("INSERT OR IGNORE INTO user_task_code_attempt(task_id) SELECT id FROM user_tasks WHERE id=? AND run_id=? AND bot_id=? AND status='pending' AND EXISTS(SELECT 1 FROM runs WHERE id=? AND status='awaiting_user')",params![task.id,task.run_id,task.bot_id,task.run_id])? == 1, "Code entry was already attempted or this step expired. Check the computer instead of submitting again.");

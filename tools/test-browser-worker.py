@@ -44,6 +44,26 @@ BOOTSTRAP = '''const {chromium} = require(process.argv[1]);
   process.once('SIGINT', stop);
   process.stdin.resume();
   process.stdin.once('end', stop);
+  await context.route('https://login.example.test/**', route=>{
+    const request=route.request();
+    if (request.url()==='https://login.example.test/session') {
+      const data=new URLSearchParams(request.postData());
+      const ok=request.method()==='POST'&&data.get('pass')==='synthetic-only'&&
+        data.get('account')==='test@example.test'&&data.get('empty')==='true'&&
+        data.get('action')==='login'&&data.get('formValue')==='preserved';
+      return route.fulfill({contentType:'text/html',body:'<body data-correct="'+ok+'">Result</body>'});
+    }
+    return route.fulfill({
+      contentType:'text/html',
+      body:`<!doctype html><form method="post" action="/session">
+        <input type="email" name="account" required><input type="password" name="pass" required>
+        <input type="hidden" name="formValue" value="preserved"><input type="hidden" name="empty">
+        <button name="action" value="login">Sign in</button></form>
+        <script>document.forms[0].onsubmit=e=>{
+          e.target.elements.empty.value=String(e.target.elements.pass.value==='');
+        }</script>`
+    });
+  });
   await context.pages()[0].goto(process.argv[4], {timeout: 10000});
   // Wait for the actual compositor surface, not only DOM navigation.
   let surface=false;
@@ -244,6 +264,99 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(caught.exception.code,'unsupported_frame')
         self.assertIn('ordinary computer tools',module.wire_error(caught.exception)['error'])
         self.assertIsNone(self.driver.snapshot)
+
+    def login_page(self):
+        self.driver.call('Page.navigate', {'url':'https://login.example.test/login?private-path'},self.driver.session)
+        script = (ROOT / 'deploy/website-login.js').read_text()
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                info = self.driver.website_login(script, {'op':'login_inspect'})
+                break
+            except module.BrowserUnavailable:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(.05)
+        self.assertEqual(set(info), {'origin','username','stamp'})
+        self.assertEqual(info['origin'], 'https://login.example.test')
+        self.assertTrue(info['username'])
+        self.assertNotIn('private-path', json.dumps(info))
+        return script, {**info, 'op':'login_submit',
+                        'login':{'username':'test@example.test','password':'synthetic-only'}}
+
+    def test_approved_website_login(self):
+        script, request = self.login_page()
+        # A separate connection matches production inspection and delivery.
+        driver = module.Driver(self.directory.name, script)
+        self.addCleanup(driver.ws.socket.close)
+        self.assertEqual(driver.website_login(script, request), {'submitted': True})
+        self.wait_for_login_result(driver)
+
+    def wait_for_login_result(self, driver):
+        deadline = time.monotonic()+5
+        while time.monotonic()<deadline:
+            try:
+                result = driver.evaluate('document.body?.dataset.correct')
+                if result is not None:
+                    self.assertEqual(result, 'true')
+                    return
+            except module.BrowserUnavailable:
+                pass
+            time.sleep(.05)
+        self.fail('Native form POST was not received')
+
+    def test_website_login_does_not_fill_intercepted_or_invalid_forms(self):
+        for change in [
+            'form.onsubmit=e=>{e.preventDefault();document.body.dataset.empty=String(!form.elements.pass.value)}',
+            'form.elements.pass.pattern="[0-9]{5}"',
+            'form.onsubmit=()=>{form.setAttribute("action","/other")}'
+        ]:
+            script, request = self.login_page()
+            self.driver.evaluate('(()=>{const form=document.forms[0];'+change+'})()')
+            self.assertEqual(self.driver.website_login(script, request), {'submitted':False})
+            self.assertTrue(self.driver.evaluate('document.forms[0].elements.pass.required && !document.forms[0].elements.pass.value'))
+            self.assertNotEqual(self.driver.evaluate('document.body.dataset.empty'), 'false')
+
+    def test_website_login_has_separate_driver_protocol(self):
+        script, request = self.login_page()
+        for enabled in [False, True]:
+            commands = [{'op':'hello', 'protocol':1, 'observer':script, 'login':enabled},
+                        {'op':'login_inspect'}, request]
+            data = ''.join(json.dumps(cmd) + chr(10) for cmd in commands)
+            result = subprocess.run(['python3', str(ROOT / 'deploy/browser-driver.py'), self.directory.name],
+                                    input=data, capture_output=True, text=True, timeout=20, check=True)
+            self.assertEqual(result.stderr, '')
+            self.assertNotIn('private-path', result.stdout)
+            self.assertNotIn('synthetic-only', result.stdout)
+            self.assertNotIn('test@example.test', result.stdout)
+            hello, checked, delivered = map(json.loads, result.stdout.splitlines())
+            self.assertEqual(hello, {'protocol':1})
+            if enabled:
+                self.assertEqual(checked['stamp'], request['stamp'])
+                self.assertEqual(delivered, {'submitted':True})
+                self.wait_for_login_result(self.driver)
+            else:
+                self.assertIn('error', checked)
+                self.assertIn('error', delivered)
+
+    def test_website_login_refuses_changed_destination_and_unsupported_forms(self):
+        script, request = self.login_page()
+        for alter in [{'stamp':'0'*64}, {'origin':'https://different.example.test'}]:
+            with self.assertRaises(module.BrowserUnavailable):
+                self.driver.website_login(script, {**request, **alter})
+        for expression in [
+            'form.setAttribute("action","/other")', 'form.setAttribute("action","https://other.example.test/")',
+            'form.method="get"', 'form.target="_blank"', 'form.elements.pass.hidden=true',
+            'form.elements.pass.autocomplete="new-password"', 'form.elements.pass.type="text"',
+            'form.insertAdjacentHTML("beforeend", `<input type="password">`)',
+            'form.querySelector("button").formAction="https://different.example.test/"'
+        ]:
+            script, request = self.login_page()
+            self.driver.evaluate('(()=>{const form=document.forms[0];'+expression+'})()')
+            with self.assertRaises(module.BrowserUnavailable):
+                self.driver.website_login(script, request)
+            self.assertIsNone(self.driver.evaluate('document.body.dataset.correct'))
+            self.assertTrue(self.driver.evaluate('document.forms[0].elements.pass.value === ""'))
 
     def test_authentication_views_do_not_produce_model_observations(self):
         observation = self.driver.observe(self.origin, {})

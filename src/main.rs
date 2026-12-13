@@ -146,6 +146,7 @@ mod timezone;
 mod uploads;
 mod user_tasks;
 mod secret_entry;
+mod login_vault;
 mod sign_in;
 mod vm;
 mod vm_maintenance;

@@ -155,8 +155,15 @@ def bound_browser(profile, display, port):
                 fields = line.split()
                 if fields[1] == f'0100007F:{port:04X}' and fields[3] == '0A':
                     inodes.add(fields[9])
-            owned = {os.readlink(fd) for fd in (entry / 'fd').iterdir()}
-            if not any(f'socket:[{inode}]' in owned for inode in inodes):
+            sockets = {f'socket:[{inode}]' for inode in inodes}
+            for fd in (entry / 'fd').iterdir():
+                try:
+                    if os.readlink(fd) in sockets:
+                        break
+                except FileNotFoundError:
+                    # A navigating tab can close unrelated descriptors mid-walk.
+                    continue
+            else:
                 continue
             matches.append((int(entry.name), (entry / 'stat').read_text().split(') ',1)[1].split()[19]))
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -233,7 +240,7 @@ class Driver:
                     raise
                 time.sleep(0.1)
 
-    def observe_once(self, origin, values):
+    def focus_page(self, origin=None):
         self.snapshot = None
         if not self.binding_current():
             raise BrowserUnavailable('identity_changed')
@@ -242,7 +249,8 @@ class Driver:
         tabs = self.call('Target.getTargets')['targetInfos']
         visible = []
         for tab in tabs:
-            if tab['type'] != 'page' or not tab['url'].startswith(origin + '/'):
+            prefix = origin + '/' if origin else 'https://'
+            if tab['type'] != 'page' or not tab['url'].startswith(prefix):
                 continue
             session = self.call('Target.attachToTarget', {'targetId': tab['targetId'], 'flatten': True})['sessionId']
             keep = False
@@ -250,7 +258,7 @@ class Driver:
                 self.call('Page.enable', session=session)
                 self.call('Runtime.enable', session=session)
                 frame = self.call('Page.getFrameTree', session=session)['frameTree']['frame']['id']
-                context = self.call('Page.createIsolatedWorld', {'frameId': frame, 'worldName': 'kindred-browser-worker'}, session)['executionContextId']
+                context = self.call('Page.createIsolatedWorld', {'frameId': frame, 'worldName': 'kindred-browser-worker' if origin else 'kindred-private-login'}, session)['executionContextId']
                 if self.evaluate('document.visibilityState === "visible" && document.hasFocus()', context, session):
                     visible.append((session, context))
                     keep = True
@@ -273,6 +281,45 @@ class Driver:
             except Exception:
                 pass
         self.session, self.context = visible[0]
+
+    def website_login(self, source, request):
+        # The public browser worker cannot request this operation. Only the
+        # separate owner handler opens a login driver with this script.
+        self.focus_page()
+        frame = self.call('Page.getFrameTree', session=self.session)['frameTree']['frame']
+
+        # Bind both calls to the isolated world's Document object. A navigation
+        # destroys that handle even if a new context reuses a numeric id.
+        document = self.call('Runtime.evaluate', {
+            'expression': 'document', 'contextId': self.context
+        }, self.session)['result']['objectId']
+
+        def invoke(signature=None, login=None):
+            result = self.call('Runtime.callFunctionOn', {
+                'functionDeclaration': source, 'objectId': document,
+                'arguments': [{'value': signature}, {'value': login}],
+                'returnByValue': True, 'silent': True
+            }, self.session)
+            if 'exceptionDetails' in result:
+                raise BrowserUnavailable('navigation')
+            return result['result'].get('value')
+
+        signature = invoke()
+        if (not signature or signature[0] != frame['securityOrigin']
+                or not self.binding_current()):
+            raise BrowserUnavailable('authentication')
+        # Tie approval to this exact process, tab, document and login form.
+        # Paths (which can contain private data) never leave the guest.
+        binding = [self.binding, frame['id'], frame['loaderId'], signature]
+        stamp = hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+        if request['op'] == 'login_inspect':
+            return {'origin': signature[0], 'username': signature[1], 'stamp': stamp}
+        if request.get('origin') != signature[0] or request.get('stamp') != stamp:
+            raise BrowserUnavailable('navigation')
+        return {'submitted': invoke(signature, request['login']) is True}
+
+    def observe_once(self, origin, values):
+        self.focus_page(origin)
         self.origin = origin
         self.evaluate('globalThis.kindredBrowser = ' + self.observer, self.context)
         result = self.evaluate('kindredBrowser.observe(' + json.dumps(values) + ',' + json.dumps(secrets.token_hex(24)) + ')', self.context)
@@ -331,6 +378,7 @@ class Driver:
 
 def serve(profile, display=None):
     driver = None
+    login = False
     for line in iter(lambda: sys.stdin.buffer.readline(65537), b''):
         try:
             if len(line) > 65536 or not line.endswith(b'\n'):
@@ -340,10 +388,13 @@ def serve(profile, display=None):
                 if driver or request['protocol'] != 1 or not isinstance(request['observer'], str) or len(request['observer']) > 32000:
                     raise ValueError('Invalid browser handshake')
                 driver = Driver(profile, request['observer'], display)
+                login = request.get('login') is True
                 response = {'protocol': 1}
-            elif driver and request['op'] == 'observe':
+            elif driver and request['op'] in ('login_inspect', 'login_submit') and login:
+                response = driver.website_login(driver.observer, request)
+            elif driver and not login and request['op'] == 'observe':
                 response = driver.observe(request['origin'], request['values'])
-            elif driver and request['op'] == 'act':
+            elif driver and not login and request['op'] == 'act':
                 response = driver.act(request['snapshot_id'], request['choice_id'])
             else:
                 raise ValueError('Unsupported browser request')

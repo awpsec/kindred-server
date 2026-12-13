@@ -28,10 +28,11 @@ Once verified, continue the authorized task from the last confirmed step. A link
 | Add or reconnect a supported Kindred connector | Use `show_connector` for that service and account. |
 | Approve a prompt on their own device | Use `request_user_action` with method `push` and describe the observed prompt. |
 | Enter a code for a visible browser challenge | Focus and verify the real code field. Use the private `sms`, `email` or `authenticator` card through `request_user_action`. |
-| Supply a required value such as an unavailable password, API key or token | Use `request_secret` and pass only the returned reference. |
+| Sign in to a website | Leave the login form open. Use `request_user_action` with method `signin` and the observed service for [private sign-in](SAVED-LOGINS.md). |
+| Supply a required value such as an API key or token | Use `request_secret` and pass only the returned reference. |
 | Interact with the VM screen to unlock a vault, complete a CAPTCHA or enter payment details | Observe the current page and request takeover through `request_user_action`. |
 
-For ordinary browser sign-in, check the destination and account and try the matching saved login first. A CAPTCHA or unusual-traffic challenge blocks the browser task. Request human help and verify the resulting screen after handback. Never infer successful sign-in from **Done** alone.
+For ordinary browser sign-in, verify the destination and request a private sign-in. The owner chooses an account and approves its use. A CAPTCHA or unusual-traffic challenge blocks the browser task. Request human help and verify the resulting screen after handback. Never infer successful sign-in from **Done** alone.
 
 ## Card placement
 

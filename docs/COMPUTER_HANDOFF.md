@@ -1,17 +1,16 @@
 # Computer handoff workflow
 
-This describes the current Kindred workflow for a human-only sign-in or
-password-manager step. This lane used synthetic accounts and pages; it did not test real sign-in or
-password-manager unlock.
+A bot can pause on the website it needs. The handoff card names the bot,
+shows the current step and offers appropriate actions. For website passwords
+use **Sign in** to approve a [saved login](SAVED-LOGINS.md) or enter one
+privately. For screen-only steps, use **Take over**, finish the step, close
+any password-manager windows, and choose **Done & resume**. **Skip this step**
+does not open a computer pane.
 
-The bot first opens and observes the relevant page. `request_user_action` is
-requires a successful screenshot after this run's latest computer action.
-A request without an earlier computer action is permitted, so the operating
-guide also directs the bot to open and inspect the relevant page first. Its instructions tell the person to sign in or unlock the manager in
-the open browser, enter passwords and one-time codes directly, and press
-**Done with subtask** when control is returned. Before returning, the person
-closes any vault or revealed-password view and returns to the destination app. The task record contains the
-human instruction and only a `done` or `skipped` outcome.
+The runtime checks for a successful observation after the last computer
+action before accepting a handoff. A request without an earlier computer
+action is permitted. The guide directs the bot to inspect the page first.
+The task records the instructions and a done or skipped outcome.
 
 In the UI, **Take over** enables the screen takeover and opens a controlled
 session. While takeover is active, the bot's screen lease is released and the
@@ -36,14 +35,10 @@ observation. `handoff_needs_observation` is run-scoped and compares the latest
 `user_action_done` with the latest successful screenshot; screenshots from
 another run do not satisfy it.
 
-Kindred does not currently expose a dedicated password-manager integration,
-unlock API, secret-entry field, credential redaction layer, or end-to-end
-password-manager acceptance test. The supported boundary is human entry in
-the visible browser. Passwords, one-time codes, recovery codes, tokens, and
-payment details must never be placed in task titles, instructions, chat,
-handoff messages, events, screenshots shared in chat, or source fixtures.
-Adding heuristic secret scanning is not a substitute for an explicit
-sensitive-entry mode and storage policy.
+The saved-login dialog and the one-time secure entry card are separate.
+The dialog can submit a login only on a matching pending website request.
+No password, code or vault passphrase belongs in the instructions, chat,
+events or shared screenshots. The sign-in fixtures use synthetic data.
 
 Relevant implementation and tests:
 

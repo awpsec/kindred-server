@@ -49,6 +49,12 @@ pub fn router(app: Shared) -> Router {
     let api = Router::new()
         .route("/status", get(status))
         .route("/connection-routes", get(crate::connection_routes::inventory))
+        .route(
+            "/login-vault",
+            get(crate::login_vault::read)
+                .post(crate::login_vault::write)
+                .layer(DefaultBodyLimit::max(crate::login_vault::REQUEST_MAX_BYTES)),
+        )
         .route("/continuity/sources/{seq}", axum::routing::patch(crate::continuity::store::source_update))
         .route("/workspace-artifact-folders", get(crate::workspace_artifacts::folder_list).post(crate::workspace_artifacts::folder_create).patch(crate::workspace_artifacts::folder_move).delete(crate::workspace_artifacts::folder_remove))
         .route("/workspace-artifacts", get(crate::workspace_artifacts::list).post(crate::workspace_artifacts::create).layer(DefaultBodyLimit::max(crate::workspace_artifacts::REQUEST_MAX_BYTES)))
@@ -155,6 +161,7 @@ pub fn router(app: Shared) -> Router {
         .route("/user-tasks", get(user_tasks))
         .route("/user-tasks/{id}/complete", post(complete_user_task))
         .route("/user-tasks/{id}/code", post(enter_user_task_code))
+        .route("/user-tasks/{id}/login", post(crate::browser_use::website_login::handle).layer(DefaultBodyLimit::max(60 * 1024)))
         .route("/secret-requests/{id}", post(secret_request_action))
         .route("/questions",get(pending_questions))
         .route("/questions/{id}/answer", post(answer_question))
@@ -432,7 +439,7 @@ async fn status(
     let quiet=slot.map(|slot|app.db.screen_quiet(slot)).transpose()?.unwrap_or(0);
     let busy=slot.is_some_and(|slot|app.screen_lock(slot).try_lock().is_err()) || quiet>db::now();
     Ok(Json(
-        json!({"primary_bot_id":crate::primary_bot::get(&app.db)?,"version":env!("CARGO_PKG_VERSION"),"vm":app.config.vm.domain,"maintenance":crate::vm_maintenance::state(&app.db)?,"control_pauses":crate::screen_control::paused(&app.db)?,"public_url":app.config.public_url,"takeover":takeover,"openrouter_configured":crate::connections::openrouter_key(&app).is_some(),"openrouter_zdr":app.config.openrouter.require_zdr,"max_steps":app.config.task_action_limit(),"screen_bot_id":screen.bot_id,"computer_pointer":app.db.setting(&format!("computer-pointer:{}",screen.bot_id))?,"computer_busy":busy,"computer_recovering_seconds":(quiet-db::now()).max(0)}),
+        json!({"primary_bot_id":crate::primary_bot::get(&app.db)?,"version":env!("CARGO_PKG_VERSION"),"login_vault":true,"vm":app.config.vm.domain,"maintenance":crate::vm_maintenance::state(&app.db)?,"control_pauses":crate::screen_control::paused(&app.db)?,"public_url":app.config.public_url,"takeover":takeover,"openrouter_configured":crate::connections::openrouter_key(&app).is_some(),"openrouter_zdr":app.config.openrouter.require_zdr,"max_steps":app.config.task_action_limit(),"screen_bot_id":screen.bot_id,"computer_pointer":app.db.setting(&format!("computer-pointer:{}",screen.bot_id))?,"computer_busy":busy,"computer_recovering_seconds":(quiet-db::now()).max(0)}),
     ))
 }
 async fn bots(State(app): State<Shared>) -> Result<Json<Vec<Bot>>> {
@@ -1279,7 +1286,7 @@ async fn computer(State(app): State<Shared>, Json(v): Json<Value>) -> Result<Jso
         vm::guest_owned(&app, &identity.owner, slot, tool, v["args"].clone()).await?,
     ))
 }
-fn screen_ready(app: &Shared, slot: i64) -> Result<()> {
+pub(crate) fn screen_ready(app: &Shared, slot: i64) -> Result<()> {
     crate::vm_maintenance::available(&app.db)?;
     let remaining = app.db.screen_quiet(slot)? - db::now();
     require!(
@@ -1967,6 +1974,8 @@ fn static_assets<S: Clone + Send + Sync + 'static>() -> Router<S> {
                 )
             }),
         )
+        .route("/login-vault.js", get(|| async { ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../ui/login-vault.js")) }))
+        .route("/website-login.js", get(|| async { ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../ui/website-login.js")) }))
         .route("/gmail-monitoring.js", get(|| async { ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../ui/gmail-monitoring.js")) }))
         .route("/slack-monitoring.js", get(|| async { ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../ui/slack-monitoring.js")) }))
         .route("/voice.js", get(|| async { ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../ui/voice.js")) }))
