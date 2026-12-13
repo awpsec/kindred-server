@@ -1,16 +1,16 @@
 # Native document and sheet editing
 
-Kindred-created Markdown documents now enter a rich-text editor instead of the
-source textarea. The editor uses a locally bundled Tiptap/ProseMirror engine,
+**New doc** creates a page-layout document. Its initial Markdown has
+`state.kindredDocument.version` set to 1. **New Markdown** and plain hosted
+Markdown use a source editor that preserves the file format. The rich editor uses a locally bundled Tiptap/ProseMirror engine,
 loaded only when editing a document. It has headings, font family/size, bold,
 italic, underline, lists, alignment, links, basic tables, color and undo/redo.
-The same editor is available from a chat card and the Artifacts workbench.
+Open the document in Artifacts to edit it. Desktop chat also offers a reading pane.
 
 A save converts the native document to HTML marked `kindred-document-v1`, retaining
 its artifact identity, metadata and unrelated shared state. Its structured editor
 model and rendered HTML are stored together in `state.kindredDocument`. Preview
-uses the existing isolated artifact frame; importing/pasting HTML into the
-editor is sanitized and then constrained by the editor schema. Custom executable
+uses the document viewer. The editor sanitizes pasted HTML and applies its schema. Custom executable
 HTML/JSX applications retain their source editor, rather than being flattened
 into a rich document.
 
