@@ -477,7 +477,7 @@ async fn codex_rpc(app: &App, bot: &Bot, run: &Run, rpc: &mut Rpc) -> Result<Str
                     );
                     ensure!(
                         questions.iter().all(|q| q["isSecret"] != true),
-                        "Use request_user_action method signin only for a website password or its preceding username step. For owner-only screen steps omit authentication. Use request_secret for other required private values. Never ask for a vault passphrase."
+                        "Use request_user_action method signin only for a website password or its preceding username step. For owner-only screen steps omit authentication. Use request_secret to open a secure entry card for other required private values. Never ask for a vault passphrase."
                     );
                     for question in questions {
                         let text = runtime::string(question, "question")?;
