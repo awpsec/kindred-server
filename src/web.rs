@@ -439,7 +439,7 @@ async fn status(
     let quiet=slot.map(|slot|app.db.screen_quiet(slot)).transpose()?.unwrap_or(0);
     let busy=slot.is_some_and(|slot|app.screen_lock(slot).try_lock().is_err()) || quiet>db::now();
     Ok(Json(
-        json!({"primary_bot_id":crate::primary_bot::get(&app.db)?,"version":env!("CARGO_PKG_VERSION"),"login_vault":true,"vm":app.config.vm.domain,"maintenance":crate::vm_maintenance::state(&app.db)?,"control_pauses":crate::screen_control::paused(&app.db)?,"public_url":app.config.public_url,"takeover":takeover,"openrouter_configured":crate::connections::openrouter_key(&app).is_some(),"openrouter_zdr":app.config.openrouter.require_zdr,"max_steps":app.config.task_action_limit(),"screen_bot_id":screen.bot_id,"computer_pointer":app.db.setting(&format!("computer-pointer:{}",screen.bot_id))?,"computer_busy":busy,"computer_recovering_seconds":(quiet-db::now()).max(0)}),
+        json!({"primary_bot_id":crate::primary_bot::get(&app.db)?,"version":env!("CARGO_PKG_VERSION"),"login_vault":true,"login_check":true,"vm":app.config.vm.domain,"maintenance":crate::vm_maintenance::state(&app.db)?,"control_pauses":crate::screen_control::paused(&app.db)?,"public_url":app.config.public_url,"takeover":takeover,"openrouter_configured":crate::connections::openrouter_key(&app).is_some(),"openrouter_zdr":app.config.openrouter.require_zdr,"max_steps":app.config.task_action_limit(),"screen_bot_id":screen.bot_id,"computer_pointer":app.db.setting(&format!("computer-pointer:{}",screen.bot_id))?,"computer_busy":busy,"computer_recovering_seconds":(quiet-db::now()).max(0)}),
     ))
 }
 async fn bots(State(app): State<Shared>) -> Result<Json<Vec<Bot>>> {

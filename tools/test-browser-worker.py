@@ -44,8 +44,67 @@ BOOTSTRAP = '''const {chromium} = require(process.argv[1]);
   process.once('SIGINT', stop);
   process.stdin.resume();
   process.stdin.once('end', stop);
-  await context.route('https://login.example.test/**', route=>{
-    const request=route.request();
+  // Observe only paths. Never persist request bodies or expose them to the page.
+  const posts=[];
+  let flow,variant,authenticated;
+  context.on('request', request=>{
+    if(request.method()==='POST')posts.push(new URL(request.url()).pathname);
+  });
+  await context.exposeFunction('fixturePostPaths',()=>posts.slice());
+  const html=(route,body)=>route.fulfill({contentType:'text/html',body});
+  const passwordStep=`<!doctype html><form method="post" action="/two-session">
+      <input type="password" name="pass" autocomplete="current-password" required>
+      <button type="submit">Sign in</button></form>`;
+  await context.route('https://other.example.test/**',route=>html(route,passwordStep));
+  await context.route('https://login.example.test/**', async route=>{
+    const request=route.request(),url=new URL(request.url()),path=url.pathname;
+    if(path==='/login'&&url.searchParams.has('fixture')){
+      if(flow!==request.url()){
+        flow=request.url();variant=url.searchParams.get('case');posts.length=0;authenticated=false;
+      }
+      if(authenticated)return html(route,'<body data-correct="true">Reloaded</body>');
+      if(url.searchParams.get('fixture')==='two')return html(route,`<!doctype html>
+        <form method="post" action="/identifier">
+          <input type="email" name="username" autocomplete="username" required>
+          <button type="submit">Continue</button></form>`);
+      return html(route,`<!doctype html><meta name="apple-mobile-web-app-title" content="Docmost">
+        <form><input id="email" type="email" autocomplete="email" required>
+          <input id="password" type="password" autocomplete="current-password" required>
+          <a href="/forgot-password">Forgot password?</a><button type="submit">Sign in</button></form>
+        <script>
+          document.addEventListener('input',e=>{if(e.target.id==='password')document.body.dataset.typed='yes'});
+          document.forms[0].onsubmit=e=>{e.preventDefault();document.body.dataset.typed='yes'};
+        </script>`);
+    }
+    if(path==='/api/auth/login'){
+      const empty=await request.frame().evaluate(()=>document.querySelector('input[type=password]')?.value===''&&!document.body.dataset.typed);
+      let data;
+      try{data=request.postDataJSON()}catch{}
+      const valid=request.method()==='POST'&&request.headers()['content-type']?.includes('application/json')&&
+        empty&&data?.email==='test@example.test'&&data.password==='synthetic-only'&&
+        Object.keys(data).sort().join(',')==='email,password';
+      if(!valid)return route.fulfill({status:400,body:'invalid fixture request'});
+      if(variant==='redirect')return route.fulfill({status:307,headers:{location:'/unexpected'},body:''});
+      if(variant==='invalid')return route.fulfill({status:401,json:{success:false,status:401}});
+      if(variant==='unknown')return route.fulfill({json:{unexpected:true}});
+      if(variant==='mfa')return route.fulfill({json:{success:true,status:200,data:{userHasMfa:true}}});
+      authenticated=true;
+      return variant==='wrapper'?route.fulfill({json:{success:true,status:200}}):route.fulfill({status:200,body:''});
+    }
+    if(path==='/login/mfa')return html(route,'<body data-correct="true"><input autocomplete="one-time-code"></body>');
+    if(path==='/identifier'){
+      const form=new URLSearchParams(request.postData());
+      if(request.method()!=='POST'||form.get('username')!=='test@example.test'||form.size!==1)
+        return html(route,'<body>Invalid identifier request</body>');
+      if(variant==='stalled')return route.fulfill({status:204,body:''});
+      if(variant==='other')return html(route,'<script>location.replace("https://other.example.test/password")</script>');
+      return html(route,passwordStep);
+    }
+    if(path==='/two-session'){
+      const form=new URLSearchParams(request.postData());
+      const ok=request.method()==='POST'&&form.size===1&&form.get('pass')==='synthetic-only';
+      return html(route,'<body data-correct="'+ok+'">Done</body>');
+    }
     if (request.url()==='https://login.example.test/session') {
       const data=new URLSearchParams(request.postData());
       const ok=request.method()==='POST'&&data.get('pass')==='synthetic-only'&&
@@ -268,15 +327,8 @@ class BrowserTests(unittest.TestCase):
     def login_page(self):
         self.driver.call('Page.navigate', {'url':'https://login.example.test/login?private-path'},self.driver.session)
         script = (ROOT / 'deploy/website-login.js').read_text()
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                info = self.driver.website_login(script, {'op':'login_inspect'})
-                break
-            except module.BrowserUnavailable:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(.05)
+        # The production read must tolerate navigation without a fixture retry.
+        info = self.driver.website_login(script, {'op':'login_inspect'})
         self.assertEqual(set(info), {'origin','username','stamp'})
         self.assertEqual(info['origin'], 'https://login.example.test')
         self.assertTrue(info['username'])
@@ -284,10 +336,160 @@ class BrowserTests(unittest.TestCase):
         return script, {**info, 'op':'login_submit',
                         'login':{'username':'test@example.test','password':'synthetic-only'}}
 
+    def change_form(self, change):
+        self.driver.evaluate('(()=>{const form=document.forms[0];'+change+'})()')
+
+    def login_fixture(self, name, variant):
+        url = f'https://login.example.test/login?fixture={name}&case={variant}'
+        self.driver.call('Page.navigate', {'url':url}, self.driver.session)
+        script = (ROOT / 'deploy/website-login.js').read_text()
+        info = self.driver.website_login(script, {'op':'login_inspect'})
+        self.assertEqual(set(info), {'origin','username','stamp','step'})
+        self.assertEqual(info['step'], 'identifier' if name == 'two' else 'docmost')
+        self.assertEqual(info['origin'], 'https://login.example.test')
+        self.assertTrue(info['username'])
+        self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), [])
+        return script, {'origin':info['origin'], 'stamp':info['stamp']}
+
+    def test_docmost_private_sign_in(self):
+        for variant in ['empty', 'wrapper', 'legacy', 'mfa', 'redirect', 'invalid', 'unknown']:
+            with self.subTest(variant=variant):
+                script, approval = self.login_fixture('docmost', variant)
+                if variant == 'legacy':
+                    self.change_form('for(const f of form.querySelectorAll("input"))f.removeAttribute("autocomplete");document.getElementById("password").id="mantine-generated"')
+                    info = self.driver.website_login(script, {'op':'login_inspect'})
+                    self.assertEqual(info['step'], 'docmost')
+                    approval['stamp'] = info['stamp']
+                reply = self.driver.website_login(script, {
+                    **approval, 'op':'login_submit',
+                    'login':{'username':'test@example.test', 'password':'synthetic-only'}
+                })
+                success = variant in ('empty','wrapper','legacy')
+                expected = {'submitted':success}
+                if variant in ('mfa','invalid'):
+                    expected['reason'] = 'verification' if variant == 'mfa' else 'declined'
+                self.assertEqual(reply, expected)
+                if success or variant == 'mfa':
+                    self.wait_for_login_result(self.driver)
+                    self.assertEqual(self.driver.evaluate('location.pathname'), '/login' if success else '/login/mfa')
+                else:
+                    self.assertTrue(self.driver.evaluate('document.getElementById("password").value==="" && !document.body.dataset.typed'))
+                self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), ['/api/auth/login'])
+
+    def test_docmost_lookalikes_do_not_qualify(self):
+        for i, change in enumerate([
+            'document.querySelector("meta").remove()',
+            'form.querySelector("a").href="https://other.example.test/forgot-password"',
+            'form.querySelector("button").formAction="/different"',
+            'history.replaceState(null, "", "/register")',
+            'document.getElementById("password").autocomplete="off"',
+        ]):
+            with self.subTest(change=change):
+                script, _ = self.login_fixture('docmost', 'lookalike'+str(i))
+                self.change_form(change)
+                info = self.driver.website_login(script, {'op':'login_inspect', 'wait':False})
+                self.assertEqual(info, {'reason':'unsupported'})
+                self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), [])
+
+    def test_login_identifier_returns_fresh_password_step(self):
+        script, approval = self.login_fixture('two', 'native')
+        follow = self.driver.website_login(script, {
+            **approval, 'op':'login_identifier', 'username':'test@example.test'
+        })
+        self.assertEqual(set(follow), {'origin','username','stamp'})
+        self.assertEqual(follow['origin'], approval['origin'])
+        self.assertNotEqual(follow['stamp'], approval['stamp'])
+        self.assertFalse(follow['username'])
+        self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), ['/identifier'])
+        request = {'op':'login_submit', 'login':{'username':'', 'password':'synthetic-only'}}
+        with self.assertRaises(module.BrowserUnavailable):
+            self.driver.website_login(script, {**request, **approval})
+        self.assertEqual(self.driver.website_login(script, {**request, **follow}), {'submitted':True})
+        self.wait_for_login_result(self.driver)
+        self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), ['/identifier','/two-session'])
+
+    def test_login_identifier_rejects_changed_origin_or_stalled_step(self):
+        for variant in ['other','stalled']:
+            with self.subTest(variant=variant):
+                script, approval = self.login_fixture('two', variant)
+                with self.assertRaises(module.BrowserUnavailable):
+                    self.driver.website_login(script, {
+                        **approval, 'op':'login_identifier', 'username':'test@example.test'
+                    })
+                self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), ['/identifier'])
+                self.assertEqual(self.driver.evaluate('location.hostname'),
+                                 'other.example.test' if variant == 'other' else 'login.example.test')
+
+    def test_login_inspection_waits_for_delayed_fields_and_never_replays_submission(self):
+        from unittest.mock import patch
+        script, request = self.login_page()
+        self.change_form('form.elements.pass.hidden=true;setTimeout(()=>form.elements.pass.hidden=false,500)')
+        self.assertEqual(self.driver.website_login(script, {'op':'login_inspect'})['stamp'], request['stamp'])
+        with patch.object(self.driver, 'login_once', side_effect=module.BrowserUnavailable('navigation')) as attempt:
+            with self.assertRaises(module.BrowserUnavailable):
+                self.driver.website_login(script, request)
+            attempt.assert_called_once()
+
+    def test_login_inspection_returns_only_closed_reasons(self):
+        for reason, change in [
+            ('identifier', 'form.elements.pass.remove();history.replaceState(null,"","/contact")'),
+            ('no_password', 'form.remove()'),
+            ('embedded', 'form.outerHTML="<iframe></iframe>"'),
+            ('verification', 'form.elements.pass.name="otp"'),
+            ('verification', 'form.elements.pass.autocomplete="one-time-code"'),
+            ('verification', 'form.insertAdjacentHTML("beforeend",\'<input name="verificationCode">\')'),
+            ('new_password', 'form.elements.pass.autocomplete="new-password"'),
+            ('new_password', 'form.elements.pass.name="confirmPassword"'),
+            ('filled', 'form.elements.pass.value="never-echo"'),
+            ('multiple', 'form.insertAdjacentHTML("beforeend","<button>Other</button>")'),
+            ('multiple', 'form.insertAdjacentHTML("afterend","<form><input type=password></form>")'),
+            ('unsupported', 'form.method="get"'),
+            ('unsupported', 'form.action="https://different.example.test/"'),
+            ('unsupported', 'form.querySelector("button").formAction="/different"'),
+            ('unsupported', 'form.querySelector("button").formMethod="get"'),
+            ('unsupported', 'form.querySelector("button").formTarget="_blank"'),
+            ('unsupported', 'form.elements.pass.removeAttribute("name")'),
+            ('unsupported', 'form.replaceWith(...form.children)'),
+        ]:
+            with self.subTest(reason=reason, change=change):
+                script, _ = self.login_page()
+                self.change_form(change)
+                result = self.driver.website_login(script, {'op':'login_inspect','wait':False})
+                self.assertEqual(result, {'reason':reason})
+
+    def test_login_recognizes_native_variants(self):
+        for change in [
+            'form.noValidate=true',
+            'form.querySelector("button").formNoValidate=true',
+            'form.elements.account.value="test@example.test";form.elements.account.readOnly=true',
+            'form.querySelector("button").formAction="/session";form.querySelector("button").formMethod="post"',
+            'form.elements.pass.autocomplete="current-password";form.insertAdjacentHTML("afterend",\'<form><input type=password autocomplete=new-password></form>\')',
+        ]:
+            with self.subTest(change=change):
+                script, request = self.login_page()
+                self.change_form(change)
+                info = self.driver.website_login(script, {'op':'login_inspect'})
+                self.assertEqual(info.get('origin'), request['origin'])
+                self.assertEqual(self.driver.website_login(script, {**request, **info}), {'submitted':True})
+                self.wait_for_login_result(self.driver)
+
+    def test_login_variants_do_not_override_selected_accounts_or_invalid_fields(self):
+        for change in [
+            'form.elements.account.value="other@example.test";form.elements.account.readOnly=true',
+            'form.noValidate=true;form.elements.account.pattern="x+"',
+            'form.querySelector("button").formNoValidate=true;form.elements.pass.pattern="x+"',
+        ]:
+            script, request = self.login_page()
+            self.change_form(change)
+            info = self.driver.website_login(script, {'op':'login_inspect'})
+            self.assertEqual(info.get('origin'), request['origin'])
+            self.assertEqual(self.driver.website_login(script, {**request, **info}), {'submitted':False})
+            self.assertTrue(self.driver.evaluate('document.forms[0].elements.pass.required && !document.forms[0].elements.pass.value'))
+
     def test_approved_website_login(self):
         script, request = self.login_page()
         # A separate connection matches production inspection and delivery.
-        driver = module.Driver(self.directory.name, script)
+        driver = module.Driver(self.directory.name, script, self.driver.display)
         self.addCleanup(driver.ws.socket.close)
         self.assertEqual(driver.website_login(script, request), {'submitted': True})
         self.wait_for_login_result(driver)
@@ -317,20 +519,46 @@ class BrowserTests(unittest.TestCase):
             self.assertTrue(self.driver.evaluate('document.forms[0].elements.pass.required && !document.forms[0].elements.pass.value'))
             self.assertNotEqual(self.driver.evaluate('document.body.dataset.empty'), 'false')
 
+    def login_wire(self, script, enabled, *operations):
+        hello = {'op':'hello', 'protocol':1, 'observer':script, 'login':enabled}
+        data = ''.join(json.dumps(cmd) + chr(10) for cmd in [hello, *operations])
+        args = ['python3', str(ROOT / 'deploy/browser-driver.py'), self.directory.name]
+        if self.driver.display:
+            args.append(self.driver.display)
+        result = subprocess.run(args, input=data, capture_output=True, text=True, timeout=20, check=True)
+        self.assertEqual(result.stderr, '')
+        for private in ('private-path','synthetic-only','test@example.test','?fixture='):
+            self.assertNotIn(private, result.stdout)
+        start, *responses = map(json.loads, result.stdout.splitlines())
+        self.assertEqual(start, {'protocol':1})
+        self.assertEqual(len(responses), len(operations))
+        return responses
+
+    def test_login_wire_restricts_both_new_flows_to_the_owner(self):
+        for step, variant in [('two','wire'), ('docmost','wire')]:
+            script, approval = self.login_fixture(step, variant)
+            command = {**approval, 'op':'login_identifier', 'username':'test@example.test'} if step=='two' else {
+                **approval, 'op':'login_submit', 'login':{'username':'test@example.test','password':'synthetic-only'}
+            }
+            for enabled in (False, True):
+                checked, delivered = self.login_wire(script, enabled, {'op':'login_inspect'}, command)
+                if not enabled:
+                    self.assertIn('error', checked)
+                    self.assertIn('error', delivered)
+                    self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), [])
+                elif step=='two':
+                    self.assertEqual(checked['step'], 'identifier')
+                    self.assertEqual(set(delivered), {'origin','username','stamp'})
+                    self.assertFalse(delivered['username'])
+                else:
+                    self.assertEqual(checked['step'], 'docmost')
+                    self.assertEqual(delivered, {'submitted': True})
+                    self.wait_for_login_result(self.driver)
+
     def test_website_login_has_separate_driver_protocol(self):
         script, request = self.login_page()
         for enabled in [False, True]:
-            commands = [{'op':'hello', 'protocol':1, 'observer':script, 'login':enabled},
-                        {'op':'login_inspect'}, request]
-            data = ''.join(json.dumps(cmd) + chr(10) for cmd in commands)
-            result = subprocess.run(['python3', str(ROOT / 'deploy/browser-driver.py'), self.directory.name],
-                                    input=data, capture_output=True, text=True, timeout=20, check=True)
-            self.assertEqual(result.stderr, '')
-            self.assertNotIn('private-path', result.stdout)
-            self.assertNotIn('synthetic-only', result.stdout)
-            self.assertNotIn('test@example.test', result.stdout)
-            hello, checked, delivered = map(json.loads, result.stdout.splitlines())
-            self.assertEqual(hello, {'protocol':1})
+            checked, delivered = self.login_wire(script, enabled, {'op':'login_inspect'}, request)
             if enabled:
                 self.assertEqual(checked['stamp'], request['stamp'])
                 self.assertEqual(delivered, {'submitted':True})

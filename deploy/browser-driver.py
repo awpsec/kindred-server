@@ -252,9 +252,9 @@ class Driver:
             prefix = origin + '/' if origin else 'https://'
             if tab['type'] != 'page' or not tab['url'].startswith(prefix):
                 continue
-            session = self.call('Target.attachToTarget', {'targetId': tab['targetId'], 'flatten': True})['sessionId']
-            keep = False
+            session, keep = None, False
             try:
+                session = self.call('Target.attachToTarget', {'targetId': tab['targetId'], 'flatten': True})['sessionId']
                 self.call('Page.enable', session=session)
                 self.call('Runtime.enable', session=session)
                 frame = self.call('Page.getFrameTree', session=session)['frameTree']['frame']['id']
@@ -266,7 +266,7 @@ class Driver:
                 # An inactive tab navigating must not block the focused tab.
                 pass
             finally:
-                if not keep:
+                if session and not keep:
                     try:
                         self.call('Target.detachFromTarget', {'sessionId': session})
                     except Exception:
@@ -285,8 +285,49 @@ class Driver:
     def website_login(self, source, request):
         # The public browser worker cannot request this operation. Only the
         # separate owner handler opens a login driver with this script.
+        if request['op'] != 'login_inspect':
+            return self.login_once(source, request)
+        # Navigation, hydration and temporary loss of focus are common during
+        # sign-in. Retry only the read, never the approved submission.
+        deadline = time.monotonic() + (2 if request.get('wait', True) else 0)
+        while True:
+            try:
+                result = self.login_once(source, request)
+            except BrowserUnavailable as error:
+                if error.code not in ('navigation', 'not_focused'):
+                    raise
+                result = {'reason': error.code}
+            if (result.get('reason') not in ('navigation', 'not_focused', 'no_password', 'identifier', 'loading')
+                    or time.monotonic() >= deadline):
+                return result
+            time.sleep(0.15)
+
+    def password_step(self, source, frame, origin):
+        # Only the next page in the owner's original tab and website may
+        # continue this approval. Never replay the identifier or a password.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            time.sleep(.15)
+            try:
+                result = self.login_once(source, {'op': 'login_inspect'}, (frame, origin))
+            except BrowserUnavailable as error:
+                if error.code in ('navigation', 'not_focused'):
+                    continue
+                raise
+            if result.get('step') == 'identifier' or result.get('reason') in (
+                    'no_password', 'identifier', 'loading', 'not_focused'):
+                continue
+            if result.get('origin') == origin:
+                return result
+            break
+        raise BrowserUnavailable('authentication')
+
+    def login_once(self, source, request, expected_page=None):
         self.focus_page()
         frame = self.call('Page.getFrameTree', session=self.session)['frameTree']['frame']
+
+        if expected_page and expected_page != (frame['id'], frame['securityOrigin']):
+            raise BrowserUnavailable('origin_changed')
 
         # Bind both calls to the isolated world's Document object. A navigation
         # destroys that handle even if a new context reuses a numeric id.
@@ -298,25 +339,47 @@ class Driver:
             result = self.call('Runtime.callFunctionOn', {
                 'functionDeclaration': source, 'objectId': document,
                 'arguments': [{'value': signature}, {'value': login}],
-                'returnByValue': True, 'silent': True
+                'returnByValue': True, 'silent': True, 'awaitPromise': True
             }, self.session)
             if 'exceptionDetails' in result:
                 raise BrowserUnavailable('navigation')
             return result['result'].get('value')
 
         signature = invoke()
-        if (not signature or signature[0] != frame['securityOrigin']
-                or not self.binding_current()):
+        if not self.binding_current():
+            raise BrowserUnavailable('identity_changed')
+        if isinstance(signature, str) and request['op'] == 'login_inspect':
+            # Diagnostics are a closed set. No page text, URLs or field values.
+            if signature in ('loading', 'not_focused', 'no_password', 'identifier', 'verification',
+                             'embedded', 'multiple', 'filled', 'unsupported', 'new_password'):
+                return {'reason': signature}
+        if (not isinstance(signature, list) or len(signature) < 3
+                or signature[2] not in ('identifier', 'native', 'docmost')
+                or signature[0] != frame['securityOrigin'] or type(signature[1]) is not bool):
             raise BrowserUnavailable('authentication')
         # Tie approval to this exact process, tab, document and login form.
         # Paths (which can contain private data) never leave the guest.
         binding = [self.binding, frame['id'], frame['loaderId'], signature]
         stamp = hashlib.sha256(json.dumps(binding).encode()).hexdigest()
         if request['op'] == 'login_inspect':
-            return {'origin': signature[0], 'username': signature[1], 'stamp': stamp}
+            receipt = {'origin': signature[0], 'username': signature[1], 'stamp': stamp}
+            if signature[2] != 'native':
+                receipt['step'] = signature[2]
+            return receipt
         if request.get('origin') != signature[0] or request.get('stamp') != stamp:
             raise BrowserUnavailable('navigation')
-        return {'submitted': invoke(signature, request['login']) is True}
+        if request['op'] == 'login_identifier':
+            if signature[2] != 'identifier' or not request.get('username'):
+                raise BrowserUnavailable('authentication')
+            if invoke(signature, {'username': request['username']}) is not True:
+                raise BrowserUnavailable('authentication')
+            return self.password_step(source, frame['id'], signature[0])
+        if signature[2] == 'identifier':
+            raise BrowserUnavailable('authentication')
+        submitted = invoke(signature, request['login'])
+        if signature[2] == 'docmost' and submitted in ('verification', 'declined'):
+            return {'submitted': False, 'reason': submitted}
+        return {'submitted': submitted is True}
 
     def observe_once(self, origin, values):
         self.focus_page(origin)
@@ -390,7 +453,7 @@ def serve(profile, display=None):
                 driver = Driver(profile, request['observer'], display)
                 login = request.get('login') is True
                 response = {'protocol': 1}
-            elif driver and request['op'] in ('login_inspect', 'login_submit') and login:
+            elif driver and request['op'] in ('login_inspect', 'login_identifier', 'login_submit') and login:
                 response = driver.website_login(driver.observer, request)
             elif driver and not login and request['op'] == 'observe':
                 response = driver.observe(request['origin'], request['values'])

@@ -213,13 +213,13 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         (
             "request_user_action",
-            "For a website password leave the observed login form open and use authentication {method:signin,service:<site>}. The owner approves a saved or one-time login. For a Tailscale VM login link use authentication {method:device_link,service:Tailscale}. Kindred opens the owner's browser and verifies the VM. Never provide a URL or use shell login. For phone approval use push. For a focused MFA code field use sms/email/authenticator with observed masked destination and length. Code submission presses Return unless automatic. Only use takeover for real screen blockers. Verify fresh state and continue after success.",
+            "Use authentication {method:signin,service:<site>} only for a visible password field or the username step of a verified website login. Keep the tab focused for owner approval of a saved or one-time login. For a Tailscale VM login link use authentication {method:device_link,service:Tailscale}. Kindred opens the owner's browser and verifies the VM. Never provide a URL or use shell login. For phone approval use push. For a focused MFA code field use sms/email/authenticator with observed masked destination and length. Code submission presses Return unless automatic. Omit authentication for owner-only VM steps (account choice, passkey, OAuth consent, MCP approval). Use security_key for a physical key. Verify fresh state and continue after success.",
             json!({"title":{"type":"string"},"instructions":{"type":"string"},"authentication":{"type":"object","properties":{"service":{"type":"string"},"method":{"type":"string","enum":["device_link","signin","sms","email","authenticator","push","security_key"]},"destination":{"type":"string"},"submission":{"type":"string","enum":["enter","automatic"]},"code_length":{"type":"integer","minimum":4,"maximum":16}},"required":["service","method"],"additionalProperties":false}}),
             vec!["title", "instructions"],
         ),
         (
             "request_secret",
-            "Private inputs only when a value is required. Opaque references for computer_type secret_ref or guest_exec secrets. Text fields are visible to you. For website sign-in use request_user_action method signin. Never request a vault passphrase. For a sign-in link, phone approval or focused MFA code use request_user_action.",
+            "Private inputs only when a value is required. Opaque references for computer_type secret_ref or guest_exec secrets. Text fields are visible to you. Use request_user_action method signin only for a website password or its preceding username step. Never request a vault passphrase. For a Tailscale VM link, phone approval or focused MFA code use request_user_action.",
             json!({"title":{"type":"string"},"reason":{"type":"string"},"service":{"type":"string"},"fields":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"name":{"type":"string"},"label":{"type":"string"},"kind":{"type":"string","enum":["password","code","api_key","token","text"]}},"required":["name","label","kind"],"additionalProperties":false}}}),
             vec!["title", "fields"],
         ),
@@ -279,7 +279,7 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         (
             "apps_list",
-            "List app bookmarks on the shared computer. Entries do not prove an app is signed in. For website passwords use request_user_action method signin on the verified login page.",
+            "List app bookmarks on the shared computer. Entries do not prove an app is signed in. Use request_user_action method signin only for a visible password field or the username step of a verified website login.",
             json!({}),
             vec![],
         ),

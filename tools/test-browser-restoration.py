@@ -29,9 +29,12 @@ class RestorationTests(f.BrowserTests):
     for entry in Path('/proc').iterdir():
      if not entry.name.isdecimal():continue
      try:
-      argv=(entry/'cmdline').read_bytes().split(b'\0')
+      argv=[a for a in (entry/'cmdline').read_bytes().split(b'\0') if a]
+      # Some Chrome builds expose a single, space-delimited process title,
+      # as handled by the production bound_browser check.
+      if len(argv)==1:argv=[os.fsencode(a) for a in shlex.split(os.fsdecode(argv[0]))]
       if f'--user-data-dir={profile}'.encode() in argv and not any(x.startswith(b'--type=') for x in argv):matches.append(entry.name)
-     except OSError:pass
+     except (OSError, ValueError):pass
     return matches
    try:
     q=queue.Queue();threading.Thread(target=lambda:q.put(browser.stdout.readline()),daemon=True).start()
@@ -42,7 +45,9 @@ class RestorationTests(f.BrowserTests):
     self.assertEqual(completed.returncode,0)
     self.assertEqual(parents(),before)
     self.assertFalse(Path(profile,'DevToolsActivePort').exists())
-    with self.assertRaises(FileNotFoundError):f.module.Driver(profile,(ROOT/'deploy/browser-observer.js').read_text(),os.environ['DISPLAY'])
+    with self.assertRaises(f.module.BrowserUnavailable) as error:
+     f.module.Driver(profile,(ROOT/'deploy/browser-observer.js').read_text(),os.environ['DISPLAY'])
+    self.assertEqual(error.exception.code,'endpoint_unavailable')
    finally:
     browser.terminate()
     try:browser.wait(timeout=8)
@@ -65,7 +70,8 @@ class RestorationTests(f.BrowserTests):
     self.assertEqual(len(selected),1)
     tab=selected[0]
     driver.call('Target.activateTarget',{'targetId':tab['targetId']})
-    windows=subprocess.check_output(['xdotool','search','--all','--onlyvisible','--pid',str(driver.binding[0]),'--name','Selected restoration fixture'],text=True).splitlines()
+    # X11 title publication can lag behind CDP activation on restore.
+    windows=subprocess.check_output(['xdotool','search','--sync','--all','--onlyvisible','--pid',str(driver.binding[0]),'--name','Selected restoration fixture'],text=True,timeout=5).splitlines()
     self.assertEqual(len(windows),1)
     subprocess.run(['xdotool','windowactivate','--sync',windows[-1]],check=True,timeout=5)
     # Record actual focus/visibility before worker observation. This is a

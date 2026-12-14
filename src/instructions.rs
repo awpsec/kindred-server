@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
-pub const VERSION: &str = "48";
+pub const VERSION: &str = "49";
 /// Provider harnesses keep the operating contract stable and append this live
 /// task snapshot after retained conversation history. Never split on user text.
 pub const LIVE_BOUNDARY: &str = "\n# Current Kindred task context\n";
@@ -451,6 +451,9 @@ mod tests {
             assert!(text.contains("Bitwarden"));
             assert!(!text.contains("Copy username / Copy password"));
             assert!(text.contains("signin") && text.contains("vault passphrase"));
+            assert!(text.contains("visible password field"));
+            assert!(text.contains("OAuth consent") && text.contains("MCP approval"));
+            assert!(text.contains("request_user_action without authentication"));
             assert!(text.contains("clipboard"));
             assert!(!text.contains("Never reveal or copy passwords"));
             assert!(!text.contains("without revealing, copying or reading the password"));

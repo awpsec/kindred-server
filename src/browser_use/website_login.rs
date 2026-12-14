@@ -26,6 +26,8 @@ pub(crate) struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    // Read-only card hint. Never returns the website or a submission stamp.
+    Check {},
     Inspect {},
     Submit {
         origin: String,
@@ -98,6 +100,27 @@ fn validate(action: &Action) -> Result<()> {
     }
     Ok(())
 }
+fn attempted(app: &Shared, task: &UserTask) -> Result<bool> {
+    Ok(app.db.0.lock().unwrap().query_row(
+        "SELECT EXISTS(SELECT 1 FROM user_task_code_attempt WHERE task_id=?1)",
+        [&task.id],
+        |row| row.get(0),
+    )?)
+}
+
+// Only the owner sees this classification. Never trust an arbitrary guest
+// error, field label or URL, including alongside otherwise valid metadata.
+fn inspection_reason(value: &Value) -> Option<&str> {
+    match value.get("reason")?.as_str() {
+        Some(
+            reason @ ("navigation" | "not_focused" | "loading" | "no_password" | "identifier"
+            | "verification" | "embedded" | "multiple" | "filled" | "new_password"
+            | "unsupported"),
+        ) => Some(reason),
+        _ => Some("unsupported"),
+    }
+}
+
 // Keep only known typed metadata. Never relay guest messages or extra fields.
 fn inspected(value: &Value) -> Result<Value> {
     let origin = value["origin"].as_str().unwrap_or("");
@@ -109,7 +132,15 @@ fn inspected(value: &Value) -> Result<Value> {
             && value["username"].is_boolean(),
         UNSUPPORTED
     );
-    Ok(json!({"origin":origin,"stamp":stamp,"username":value["username"]}))
+    let mut receipt = json!({"origin":origin,"stamp":stamp,"username":value["username"]});
+    if let Some(step) = value.get("step") {
+        ensure!(
+            (step == "identifier" || step == "docmost") && value["username"] == true,
+            UNSUPPORTED
+        );
+        receipt["step"] = step.clone();
+    }
+    Ok(receipt)
 }
 
 fn reserve(app: &Shared, task: &UserTask, vault: Option<&Version>) -> Result<()> {
@@ -137,36 +168,66 @@ pub(crate) async fn handle(
         .map_err(|_| Error::with_status(StatusCode::BAD_REQUEST, "Invalid website sign-in."))?;
     let task = waiting(&app, &id, &request)?;
     validate(&request.action)?;
-    let slot = app
-        .db
-        .existing_screen(&task.bot_id)?
-        .ok_or_else(|| anyhow::anyhow!(UNSUPPORTED))?;
-    let lock = app.screen_lock(slot);
-    let _lease = tokio::time::timeout(Duration::from_secs(10), lock.lock())
-        .await
-        .map_err(|_| anyhow::anyhow!("The computer is busy. Try again shortly."))?;
-    let check = || -> Result<(), Error> {
-        web::screen_ready(&app, slot)?;
-        waiting(&app, &id, &request)?;
-        if app.db.screen_takeover(slot)? || app.db.bot(&task.bot_id)?.profile.archived {
-            return Err(Error::with_status(
-                StatusCode::CONFLICT,
-                "The computer isn’t available for private sign-in.",
-            ));
+    let preview = matches!(request.action, Action::Check {});
+    let inspect = preview || matches!(request.action, Action::Inspect {});
+    // Report closed, owner-only states. Even a malformed guest response must
+    // never turn into UI text or a partially usable sign-in approval.
+    let blocked = |reason: &str| {
+        if inspect {
+            Ok(Json(json!({"status":"unavailable","reason":reason})))
+        } else {
+            Err(Error::with_status(StatusCode::PRECONDITION_FAILED, CHANGED))
         }
-        Ok(())
     };
-    check()?;
-    let mut browser = GuestBrowser::login(&app, &task.bot_id, slot)
-        .await
-        .map_err(|_| anyhow::anyhow!(UNSUPPORTED))?;
-    let observed = inspected(
-        &browser
-            .request(json!({"op":"login_inspect"}))
-            .await
-            .map_err(|_| anyhow::anyhow!(UNSUPPORTED))?,
-    )?;
-    check()?;
+    let Some(slot) = app.db.existing_screen(&task.bot_id)? else {
+        return blocked("no_computer");
+    };
+    let lock = app.screen_lock(slot);
+    let wait = Duration::from_secs(if preview { 1 } else { 10 });
+    let Ok(_lease) = tokio::time::timeout(wait, lock.lock()).await else {
+        return blocked("busy");
+    };
+    let check = || -> Result<bool, Error> {
+        waiting(&app, &id, &request)?;
+        Ok(web::screen_ready(&app, slot).is_ok()
+            && !app.db.screen_takeover(slot)?
+            && !app.db.bot(&task.bot_id)?.profile.archived)
+    };
+    if !check()? {
+        return blocked("busy");
+    }
+    // Once an attempt is claimed, even a transport error may mean it was
+    // delivered. Don't invite the owner to unlock or submit a second time.
+    if attempted(&app, &task)? {
+        if !inspect {
+            return Err(Error::with_status(StatusCode::CONFLICT, UNCERTAIN));
+        }
+        return blocked("attempted");
+    }
+    // A card hint must not keep the screen lease through a stalled guest
+    // connection. Drop the private driver on timeout, before any submission.
+    let inspect_page = async {
+        let mut browser = GuestBrowser::login(&app, &task.bot_id, slot).await?;
+        let reply = browser
+            .request(json!({"op":"login_inspect","wait":inspect}))
+            .await?;
+        Ok::<_, anyhow::Error>((browser, reply))
+    };
+    let limit = Duration::from_secs(if preview { 6 } else { 25 });
+    let result = tokio::time::timeout(limit, inspect_page).await;
+    if !check()? {
+        return blocked("busy");
+    }
+    let Ok(Ok((mut browser, reply))) = result else {
+        return blocked("browser_unavailable");
+    };
+    if let Some(reason) = inspection_reason(&reply) {
+        return blocked(reason);
+    }
+    let observed = inspected(&reply)?;
+    if preview {
+        return Ok(Json(json!({"status":"available"})));
+    }
     let Action::Submit {
         origin,
         stamp,
@@ -181,17 +242,48 @@ pub(crate) async fn handle(
         || observed["stamp"] != *stamp
         || observed["username"] != !username.is_empty()
     {
-        return Err(Error::with_status(StatusCode::CONFLICT, CHANGED));
+        return Err(Error::with_status(StatusCode::PRECONDITION_FAILED, CHANGED));
     }
     reserve(&app, &task, vault.as_ref())?;
-    // Only here does the approved login traverse the private guest channel.
+    // One claim covers both steps. Only the identifier reaches the guest
+    // until it verifies a password form on the original site and tab.
+    let target = if observed["step"] == "identifier" {
+        let next = browser
+            .request(json!({"op":"login_identifier","origin":origin,
+            "stamp":stamp,"username":username}))
+            .await
+            .map_err(|_| anyhow::anyhow!(UNCERTAIN))?;
+        let next = inspected(&next).map_err(|_| anyhow::anyhow!(UNCERTAIN))?;
+        if next["origin"] != *origin || next["step"] == "identifier" || !check()? {
+            return Err(Error::with_status(StatusCode::CONFLICT, UNCERTAIN));
+        }
+        next
+    } else {
+        observed
+    };
     // No CLI arguments, generic guest commands, observer calls or tool results.
+    let account = if target["username"] == true {
+        username.as_str()
+    } else {
+        ""
+    };
     let reply = browser
-        .request(json!({"op":"login_submit","origin":origin,"stamp":stamp,
-        "login":{"username":username,"password":password}}))
+        .request(
+            json!({"op":"login_submit","origin":origin,"stamp":target["stamp"],
+        "login":{"username":account,"password":password,"expected_account":username}}),
+        )
         .await
         .map_err(|_| anyhow::anyhow!(UNCERTAIN))?;
     if reply["submitted"] != true {
+        // A recognized Docmost challenge or rejection is terminal for this
+        // approval. Keep control with the owner and never relay site errors.
+        if target["step"] == "docmost" && reply["submitted"] == false {
+            match reply["reason"].as_str() {
+                Some("verification") => return Ok(Json(json!({"status":"verification"}))),
+                Some("declined") => return Ok(Json(json!({"status":"declined"}))),
+                _ => {}
+            }
+        }
         return Err(Error::with_status(StatusCode::CONFLICT, UNCERTAIN));
     }
     app.db
@@ -244,6 +336,29 @@ mod tests {
             assert!(!valid_origin(bad));
         }
         let observed = json!({"origin":body["origin"],"stamp":body["stamp"],"username":true});
+        assert_eq!(inspection_reason(&observed), None);
+        for step in ["identifier", "docmost", "untrusted"] {
+            let mut result = observed.clone();
+            result["step"] = json!(step);
+            assert_eq!(inspected(&result).is_ok(), step != "untrusted");
+            result["username"] = json!(false);
+            assert!(inspected(&result).is_err());
+        }
+        for (guest, safe) in [
+            ("identifier", "identifier"),
+            ("filled", "filled"),
+            ("navigation", "navigation"),
+            ("a private page title", "unsupported"),
+        ] {
+            assert_eq!(
+                inspection_reason(&json!({"reason": guest, "origin": body["password"]})),
+                Some(safe)
+            );
+        }
+        assert_eq!(
+            inspection_reason(&json!({"reason":null})),
+            Some("unsupported")
+        );
         let mut extra = observed.clone();
         extra["other"] = body["password"].clone();
         assert_eq!(inspected(&extra).unwrap(), observed);
@@ -293,9 +408,45 @@ mod tests {
             )
             .is_err()
         );
+        assert!(!attempted(&app, &task).unwrap());
         reserve(&app, &task, Some(&current)).unwrap();
+        assert!(attempted(&app, &task).unwrap());
         assert!(reserve(&app, &task, None).is_err());
         assert!(reserve(&app, &task, Some(&current)).is_err());
+    }
+
+    #[tokio::test]
+    async fn card_and_dialog_do_not_claim_attempts_or_reopen_used_logins() {
+        let (app, task, _) = paused("signin");
+        let slot = app.db.screen(&task.bot_id).unwrap();
+        crate::screen_control::set(&app.db, slot, true, "manual").unwrap();
+        let router = web::router(app.clone());
+        for (action, reason) in [
+            ("check", "busy"),
+            ("inspect", "busy"),
+            ("check", "attempted"),
+            ("inspect", "attempted"),
+        ] {
+            if action == "check" && reason == "attempted" {
+                assert!(!attempted(&app, &task).unwrap());
+                crate::screen_control::set(&app.db, slot, false, "manual").unwrap();
+                reserve(&app, &task, None).unwrap();
+            }
+            let payload = json!({"bot_id": task.bot_id, "run_id":task.run_id, "action":action});
+            let request = axum::http::Request::post(format!("/api/user-tasks/{}/login", task.id))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", app.token))
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"status":"unavailable","reason":reason})
+            );
+        }
+        assert_eq!(app.db.user_task(&task.id).unwrap().status, "pending");
     }
 
     #[tokio::test]
