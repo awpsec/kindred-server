@@ -449,6 +449,16 @@ fn bounded_context_model_budgets_and_diagnostics_do_not_log_content() {
         let text = crate::instructions::build(&app, &b, &run, &tools, Some(window)).unwrap();
         let parsed = packet(&text);
         assert_eq!(parsed["context_selection"]["window_tokens"], window);
+        let access = &parsed["environment"]["local_access"];
+        assert_eq!(access["ready"], false);
+        assert!(access["blockers"].as_array().unwrap().iter().any(|b| b["code"] == "global_off"));
+        assert_eq!(parsed["progress_updates"]["mode"], "summaries");
+        assert_eq!(parsed["progress_updates"]["minimum_interval_seconds"], 60);
+        if window == 32768 {
+            assert!(access["guidance"].as_str().unwrap().contains("local_access_status"));
+        } else {
+            assert!(access["blockers"][0]["action"].is_string());
+        }
         assert!(
             store::estimated_tokens(&text)
                 + store::estimated_tokens(&json!(tools).to_string())

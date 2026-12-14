@@ -683,6 +683,27 @@ pub fn budget_packet(
     if fixed + estimated_tokens(&packet.to_string()) > ceiling.saturating_sub(256) {
         compact_empty_context(packet);
     }
+    if window < 64000 && fixed + estimated_tokens(&packet.to_string()) > ceiling.saturating_sub(256) {
+        // The bounded core already covers desktop permissions and narration.
+        // Keep every device, blocker code and cadence setting. Setup steps are
+        // available via local_access_status even when local tools are disabled.
+        if let Some(local) = packet.pointer_mut("/environment/local_access")
+            && local["ready"] == false
+        {
+            if let Some(blockers) = local["blockers"].as_array_mut() {
+                for blocker in blockers.iter_mut().filter_map(Value::as_object_mut) {
+                    blocker.remove("action");
+                }
+            }
+            local["routing"] = json!("Never substitute or broadcast to another desktop.");
+            local["guidance"] = json!("Only the user can enable access. Read local_access_status for setup and routing.");
+        }
+        if packet["progress_updates"]["mode"] == "summaries" {
+            packet["progress_updates"]["guidance"] = json!(
+                "Work quietly on brief tasks. Discover connector schemas silently. Skip opening announcements. Share meaningful milestones only. Show questions, approvals, blockers and status immediately. User requests and quiet routines override cadence."
+            );
+        }
+    }
     let mut omitted_sections = std::collections::BTreeMap::new();
     for path in &omitted {
         *omitted_sections.entry(path).or_insert(0usize) += 1;
