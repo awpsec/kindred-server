@@ -236,7 +236,7 @@ pub fn context(db: &Db, run: &Run) -> Result<Value> {
     if run.bot_id != bot || run.chat_id != format!("dm-{bot}") {
         return Ok(json!({"is_initiative":true,"owner_bot_id":bot,"background_budget":budget}));
     }
-    let mut messages: Vec<Value> = c.prepare("SELECT seq,sender,substr(body,1,2000),created FROM chat_messages WHERE chat_id=? AND suppressed=0 AND kind IN ('message','assistant','result') ORDER BY seq DESC LIMIT 16")?.query_map([format!("dm-{bot}")], |r| Ok(json!({"seq":r.get::<_,i64>(0)?,"sender":r.get::<_,String>(1)?,"body":r.get::<_,String>(2)?,"created":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<_>>()?;
+    let mut messages: Vec<Value> = c.prepare("SELECT seq,sender,substr(body,1,2000),created FROM continuity_current_messages WHERE chat_id=? AND kind IN ('message','assistant','result') ORDER BY seq DESC LIMIT 16")?.query_map([format!("dm-{bot}")], |r| Ok(json!({"seq":r.get::<_,i64>(0)?,"sender":r.get::<_,String>(1)?,"body":r.get::<_,String>(2)?,"created":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<_>>()?;
     let mut remaining = 8000usize;
     let mut shortened = false;
     messages.retain_mut(|message| {

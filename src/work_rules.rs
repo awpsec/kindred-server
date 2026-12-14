@@ -82,7 +82,7 @@ fn member_source(c: &Connection, bot: &str, chat: &str, seq: i64) -> Result<Opti
     let Some(sender) = owner(c, bot, chat)? else {
         return Ok(None);
     };
-    Ok(c.query_row("SELECT m.body FROM chat_messages m WHERE m.seq=?1 AND m.chat_id=?2 AND m.sender=?3 AND m.kind='message' AND m.suppressed=0 AND NOT EXISTS(SELECT 1 FROM continuity_source_state s WHERE s.message_seq=m.seq AND s.status<>'active')", params![seq,chat,sender], |r| r.get(0)).optional()?)
+    Ok(c.query_row("SELECT m.body FROM continuity_current_messages m WHERE m.seq=?1 AND m.chat_id=?2 AND m.sender=?3 AND m.kind='message'", params![seq,chat,sender], |r| r.get(0)).optional()?)
 }
 fn field<'a>(args: &'a Value, key: &str, limit: usize) -> Result<&'a str> {
     let value = crate::runtime::string(args, key)?.trim();
@@ -294,7 +294,8 @@ mod tests {
         let db = Db::open(":memory:").unwrap();
         let bot = crate::tests::bot(&db, "codex");
         let id=db.queue(&bot.id,"For client replies, check available credentials, delegate validation, and prepare drafts. Stop before sending and report in our DM.",0).unwrap();
-        let run = db.run(&id).unwrap();
+        let run = db.claim_bot(&bot.id).unwrap().unwrap();
+        assert_eq!(run.id, id);
         let seq: i64 =
             db.0.lock()
                 .unwrap()
@@ -389,6 +390,23 @@ mod tests {
         old.import_transfer(&legacy).unwrap();
         assert_eq!(read(&old, &run, false).unwrap()["items"], json!([]));
     }
+    #[test]
+    fn queued_owner_instructions_cannot_change_rules_before_pickup() {
+        let (db, bot, run, mut args) = setup();
+        let next = db.queue(&bot.id, "Prepare drafts for client replies", 0).unwrap();
+        let seq: i64 = db.0.lock().unwrap().query_row(
+            "SELECT message_seq FROM run_message_sources WHERE run_id=?",
+            [&next],
+            |r| r.get(0),
+        ).unwrap();
+        args["source_message_seq"] = json!(seq);
+        assert!(save(&db, &run, &args).is_err());
+        db.finish(&run.id, "completed", "", "").unwrap();
+        let claimed = db.claim_bot(&bot.id).unwrap().unwrap();
+        assert_eq!(claimed.id, next);
+        assert_eq!(save(&db, &claimed, &args).unwrap()["saved"], true);
+    }
+
     #[test]
     fn scope_rejects_teammate_sources_and_stale_changes_then_accepts_revocation() {
         let (db, bot, run, mut args) = setup();

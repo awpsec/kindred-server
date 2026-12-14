@@ -743,6 +743,24 @@ mod tests {
     }
 
     #[test]
+    fn explicit_queue_attachments_wait_for_their_message() {
+        let app = tests::app();
+        let db = &app.db;
+        let bot = tests::bot(db, "codex");
+        db.queue(&bot.id, "First task", 0).unwrap();
+        let current = db.claim_bot(&bot.id).unwrap().unwrap();
+        let file = db.upload_file(&current.chat_id, "later.txt", "bGF0ZXI=").unwrap();
+        let id = file["id"].as_str().unwrap();
+        let next = db.chat_send_files(&current.chat_id, "Second task", &[], &[id.into()]).unwrap();
+        assert_eq!(db.upload_bytes(id).unwrap().1, b"later");
+        assert_eq!(db.run_upload(&db.run(&next[0]).unwrap(), id).unwrap().1, b"later");
+        assert!(db.run_upload(&current, id).is_err());
+        db.finish(&current.id, "completed", "", "").unwrap();
+        assert_eq!(db.claim_bot(&bot.id).unwrap().unwrap().id, next[0]);
+        assert_eq!(db.run_upload(&current, id).unwrap().1, b"later");
+    }
+
+    #[test]
     fn explicit_queue_hides_quoted_text_from_steers_until_pushed() {
         let app = tests::app();
         let db = &app.db;

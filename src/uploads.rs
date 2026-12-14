@@ -94,7 +94,17 @@ impl Db {
         )?)
     }
     pub fn run_upload(&self, run: &Run, id: &str) -> Result<(String, Vec<u8>)> {
-        Ok(self.0.lock().unwrap().query_row("SELECT u.name,u.bytes FROM uploads u JOIN runs r ON r.chat_id=u.chat_id WHERE u.id=? AND r.id=? AND r.bot_id=? AND u.message_seq IS NOT NULL",params![id,run.id,run.bot_id],|r|Ok((r.get(0)?,r.get(1)?)))?)
+        // The receiving run can prepare its own input. Other runs in this
+        // chat must wait for the message to enter conversation history.
+        Ok(self.0.lock().unwrap().query_row(
+            "SELECT u.name,u.bytes FROM uploads u JOIN runs r ON r.chat_id=u.chat_id
+             WHERE u.id=? AND r.id=? AND r.bot_id=? AND u.message_seq IS NOT NULL
+             AND (u.message_seq NOT IN (SELECT message_seq FROM pending_queued_messages)
+                  OR EXISTS(SELECT 1 FROM run_message_sources s
+                            WHERE s.run_id=r.id AND s.message_seq=u.message_seq))",
+            params![id, run.id, run.bot_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 }
 pub fn bind(c: &Connection, chat: &str, seq: i64, ids: &[String]) -> Result<()> {

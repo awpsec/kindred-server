@@ -563,6 +563,22 @@ fn ready_now() -> (Db, Bot, i64) {
 }
 
 #[test]
+fn initiative_context_omits_owner_followups_until_claim() {
+    let (db, bot, time) = ready_now();
+    initiative::tick(&db, time).unwrap();
+    let run = db.claim_bot(&bot.id).unwrap().unwrap();
+    assert!(initiative::is_run(&db.0.lock().unwrap(), &run.id).unwrap());
+    let next = db.queue(&bot.id, "Waiting for the next turn", 0).unwrap();
+    let recent = initiative::context(&db, &run).unwrap()["recent_dm_messages"].to_string();
+    assert!(recent.contains("Prepare the contract draft"));
+    assert!(!recent.contains("Waiting for the next turn"));
+    db.finish(&run.id, "completed", "", "").unwrap();
+    assert_eq!(db.claim_bot(&bot.id).unwrap().unwrap().id, next);
+    let recent = initiative::context(&db, &run).unwrap()["recent_dm_messages"].to_string();
+    assert!(recent.contains("Waiting for the next turn"));
+}
+
+#[test]
 fn initiative_reliability_concurrent_tick_and_claim_starts_one_check() {
     use std::sync::{Arc, Barrier, Mutex};
     let (db, b, t) = ready_now();
