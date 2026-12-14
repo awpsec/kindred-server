@@ -272,8 +272,15 @@ impl Db {
             bytes += text.len();
             let files:Vec<Value>=tx.prepare("SELECT id,name,length(bytes) FROM uploads WHERE message_seq=? ORDER BY rowid")?
                 .query_map([message_seq],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"size":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<_>>()?;
-            let quote =
+            let mut quote =
                 crate::message_actions::reply_for_message(&tx, &run.chat_id, message_seq)?;
+            if let Some(seq) = quote.as_ref().and_then(|q| q["seq"].as_i64()) {
+                let pending: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_queued_messages WHERE message_seq=?)",
+                    [seq], |r| r.get(0),
+                )?;
+                if pending { quote = None; }
+            }
             updates.push(json!({"source_run_id":source,"message_seq":message_seq,"role":"user","text":text,"files":files,"selected_reply":quote}));
         }
         if updates.is_empty() {tx.commit()?;return Ok(None);}
@@ -684,6 +691,132 @@ mod tests {
         assert_eq!(followups.len(), 1);
         assert_eq!(followups[0]["source_run_id"], steer[0]);
         assert_eq!(app.db.run(&queued[0]).unwrap().status, "queued");
+    }
+
+    #[test]
+    fn explicit_queue_waits_for_each_claim_before_model_context_and_recall() {
+        let app = tests::app();
+        let db = &app.db;
+        let bot = tests::bot(db, "codex");
+        db.queue(&bot.id, "Keep working", 0).unwrap();
+        let current = db.claim_bot(&bot.id).unwrap().unwrap();
+        let chat = &current.chat_id;
+        let queue = |text: &str| {
+            db.chat_send_request_mode(chat, text, &[], &[], None, None, "queue")
+                .unwrap()
+                .remove(0)
+        };
+        let first = queue("Halcyon");
+        let second = queue("Kingfisher");
+        let owner = db.chat_messages(chat).unwrap();
+        let seq = |text: &str| {
+            let row = owner.iter().find(|m| m["text"] == text).unwrap();
+            assert_eq!(row["delivery"][0]["mode"], "queue");
+            assert_eq!(row["delivery"][0]["status"], "queued");
+            row["seq"].as_i64().unwrap()
+        };
+        let a = seq("Halcyon");
+        let b = seq("Kingfisher");
+        let check = |run: &Run, visible_a: bool, visible_b: bool| {
+            let prompt = runtime::instructions(&app, &bot, run).unwrap();
+            let read = db.bot_chat_read(&bot.id, chat, 0, 30).unwrap();
+            for (text, id, visible) in [("Halcyon", a, visible_a), ("Kingfisher", b, visible_b)] {
+                assert_eq!(prompt.contains(text), visible);
+                assert_eq!(read["messages"].to_string().contains(text), visible);
+                assert_eq!(db.bot_chat_message(&bot.id, chat, id, 0).is_ok(), visible);
+                for query in [text.to_owned(), format!("message:{id}")] {
+                    let found = crate::continuity::search_for(db, run, None, &query).unwrap();
+                    assert_eq!(found["items"].to_string().contains(text), visible);
+                }
+            }
+        };
+        assert!(db.offer_followups(&current).unwrap().is_none());
+        check(&current, false, false);
+        db.finish(&current.id, "completed", "Done", "").unwrap();
+        let next = db.claim_bot(&bot.id).unwrap().unwrap();
+        assert_eq!(next.id, first);
+        check(&next, true, false);
+        db.finish(&next.id, "completed", "Done again", "").unwrap();
+        let last = db.claim_bot(&bot.id).unwrap().unwrap();
+        assert_eq!(last.id, second);
+        check(&last, true, true);
+    }
+
+    #[test]
+    fn explicit_queue_hides_quoted_text_from_steers_until_pushed() {
+        let app = tests::app();
+        let db = &app.db;
+        let bot = tests::bot(db, "codex");
+        db.queue(&bot.id, "Keep working", 0).unwrap();
+        let current = db.claim_bot(&bot.id).unwrap().unwrap();
+        let chat = &current.chat_id;
+        let queued = db
+            .chat_send_request_mode(chat, "Dragonfly", &[], &[], None, None, "queue")
+            .unwrap();
+        let id = db
+            .chat_messages(chat)
+            .unwrap()
+            .into_iter()
+            .find(|m| m["text"] == "Dragonfly")
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+        db.chat_send_request_mode(
+            chat,
+            "Quick clarification",
+            &[],
+            &[],
+            Some(id),
+            None,
+            "steer",
+        )
+        .unwrap();
+        let history = db.chat_messages(chat).unwrap();
+        let reply = history
+            .iter()
+            .find(|m| m["text"] == "Quick clarification")
+            .unwrap();
+        assert_eq!(reply["reply_to"]["text"], "Dragonfly");
+        let prompt = runtime::instructions(&app, &bot, &current).unwrap();
+        assert!(prompt.contains("Quick clarification"));
+        assert!(!prompt.contains("Dragonfly"));
+        let followups = db.test_completed_followups(&current).unwrap();
+        assert_eq!(followups.len(), 1);
+        assert_eq!(followups[0]["text"], "Quick clarification");
+        assert!(followups[0]["selected_reply"].is_null());
+
+        assert_eq!(db.push_queued(chat, &queued).unwrap()["requested_count"], 1);
+        assert!(db.user_turn_waiting(&current).unwrap());
+        let pushed = db.test_completed_followups(&current).unwrap();
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["text"], "Dragonfly");
+        assert!(db.bot_chat_message(&bot.id, chat, id, 0).is_ok());
+    }
+
+    #[test]
+    fn explicit_queue_team_history_becomes_visible_on_first_recipient_claim() {
+        let app = tests::app();
+        let db = &app.db;
+        let a = tests::bot(db, "codex");
+        let b = tests::bot(db, "codex");
+        let chat: crate::chats::Chat =
+            serde_json::from_value(json!({"id":"queue-team","name":"Team","members":[a.id,b.id]}))
+                .unwrap();
+        db.save_chat(&chat).unwrap();
+        let runs = db
+            .chat_send_request_mode(&chat.id, "Flicker", &chat.members, &[], None, None, "queue")
+            .unwrap();
+        assert_eq!(runs.len(), 2);
+        let visible = || {
+            db.shared_chat_context(&b.id, "")
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "Flicker")
+        };
+        assert!(!visible());
+        db.claim_bot(&a.id).unwrap().unwrap();
+        assert!(visible());
+        assert_eq!(db.run(&runs[1]).unwrap().status, "queued");
     }
 
     #[test]

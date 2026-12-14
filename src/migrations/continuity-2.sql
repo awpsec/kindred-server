@@ -71,10 +71,32 @@ WHEN old.kind='tool_result' BEGIN
 END;
 INSERT OR IGNORE INTO continuity_schema VALUES(2,unixepoch());
 
--- Model-derived chat prose inherits the source epochs of its authoring run.
 DROP VIEW IF EXISTS continuity_current_messages;
+DROP VIEW IF EXISTS pending_queued_messages;
+-- Start with the bounded queue (runs_status), not the entire chat history.
+-- One send allocates all recipients in the same round. As soon as any recipient
+-- starts or the owner explicitly steers it, the message becomes shared history.
+CREATE VIEW pending_queued_messages AS
+SELECT DISTINCT src.message_seq
+FROM runs q
+JOIN run_message_sources src ON src.run_id=q.id
+JOIN message_send_modes mode ON mode.message_seq=src.message_seq
+WHERE q.status='queued' AND mode.mode='queue'
+AND NOT EXISTS (
+  SELECT 1 FROM runs recipient
+  JOIN run_message_sources other ON other.run_id=recipient.id
+  WHERE recipient.round_id=q.round_id AND other.message_seq=src.message_seq
+  AND (recipient.status<>'queued'
+    OR EXISTS(SELECT 1 FROM steering_requests s JOIN runs active ON active.id=s.run_id
+      WHERE s.source_run_id=recipient.id AND active.status IN ('running','awaiting_approval','awaiting_user'))
+    OR EXISTS(SELECT 1 FROM followup_offer_sources f WHERE f.source_run_id=recipient.id))
+);
+
+-- Model-derived chat prose inherits the source epochs of its authoring run.
+-- Pending sends stay in the owner's transcript, outside model reads and recall.
 CREATE VIEW continuity_current_messages AS
 SELECT m.* FROM chat_messages m WHERE m.suppressed=0
+AND m.seq NOT IN (SELECT message_seq FROM pending_queued_messages)
 AND NOT EXISTS(SELECT 1 FROM continuity_source_state s WHERE s.message_seq=m.seq AND s.status<>'active')
 AND (m.sender='user' OR m.sender LIKE 'human:%' OR (
   COALESCE((SELECT epoch FROM continuity_sessions WHERE run_id=m.run_id),0)=COALESCE((SELECT epoch FROM continuity_epochs WHERE chat_id=m.chat_id),0)

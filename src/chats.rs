@@ -371,10 +371,35 @@ impl Db {
         let (has_before, has_after): (bool, bool) = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE chat_id=?1 AND suppressed=0 AND (created,COALESCE(history_order,printf('%020d:%020d',seq,0)))<(?2,?3)), EXISTS(SELECT 1 FROM chat_messages WHERE chat_id=?1 AND suppressed=0 AND (created,COALESCE(history_order,printf('%020d:%020d',seq,0)))>(?4,?5))",
             params![id,first_time,rows.first().and_then(|r|r["history_order"].as_str()),last_time,rows.last().and_then(|r|r["history_order"].as_str())], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        // A busy turn may produce more than a page of output before the next
+        // send starts. Return off-page queue entries without changing cursors
+        // or spending the history limit on messages pinned to the composer.
+        let mut queued = Vec::new();
+        if has_before || has_after {
+            let visible: Vec<_> = rows.iter().map(|m| &m["seq"]).collect();
+            let mut query = c.prepare(
+                "SELECT m.seq,m.body FROM pending_queued_messages p
+                 JOIN chat_messages m ON m.seq=p.message_seq
+                 WHERE m.chat_id=?1 AND m.suppressed=0 AND m.sender='user' AND m.kind='message'
+                 AND m.seq NOT IN (SELECT value FROM json_each(?2))
+                 ORDER BY m.seq LIMIT 150",
+            )?;
+            let pending = query.query_map(params![id, serde_json::to_string(&visible)?], |r| {
+                Ok(json!({"seq":r.get::<_,i64>(0)?,"text":r.get::<_,String>(1)?,"sender":"user","kind":"message"}))
+            })?;
+            for message in pending {
+                queued.push(message?);
+            }
+        }
         drop(c);
+        for message in &mut queued {
+            let seq = message["seq"].as_i64().unwrap();
+            message["delivery"] = json!(self.followup_delivery(seq)?);
+            message["files"] = json!(self.message_uploads(seq)?);
+        }
         let waiting_states = crate::waiting_state::for_chat(&self.0.lock().unwrap(),id)?;
         Ok(
-            json!({"chat":chat,"messages":self.decorate_chat_messages(rows)?,"pending_waits":self.collaboration_waits(id)?,"waiting_states":waiting_states,"commands":crate::command_jobs::chat_jobs(self,id)?,"page":{"has_before":has_before,"has_after":has_after,"first":first,"last":last}}),
+            json!({"chat":chat,"messages":self.decorate_chat_messages(rows)?,"queued_messages":queued,"pending_waits":self.collaboration_waits(id)?,"waiting_states":waiting_states,"commands":crate::command_jobs::chat_jobs(self,id)?,"page":{"has_before":has_before,"has_after":has_after,"first":first,"last":last}}),
         )
     }
     fn decorate_chat_messages(&self, mut rows: Vec<Value>) -> Result<Vec<Value>> {
@@ -978,6 +1003,29 @@ impl Db {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+    #[test]
+    fn queued_messages_remain_available_outside_the_history_window() {
+        let db = Db::open(":memory:").unwrap();
+        let bot = crate::tests::bot(&db, "codex");
+        let chat = format!("dm-{}", bot.id);
+        let queued = db.queue(&bot.id, "Next turn", 0).unwrap();
+        db.chat_send_request_mode(&chat, "Ordinary", &[], &[], None, None, "steer")
+            .unwrap();
+        let page = db.chat_message_page(&chat, None, None, 1).unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(page["messages"][0]["text"], "Ordinary");
+        assert_eq!(page["page"]["first"], page["messages"][0]["seq"]);
+        assert_eq!(page["queued_messages"].as_array().unwrap().len(), 1);
+        let pinned = &page["queued_messages"][0];
+        assert_eq!(pinned["text"], "Next turn");
+        assert_eq!(pinned["delivery"][0]["run_id"], queued);
+        let older = db.chat_message_page(&chat, page["page"]["first"].as_i64(), None, 1).unwrap();
+        assert_eq!(older["messages"][0]["seq"], pinned["seq"]);
+        assert_eq!(older["queued_messages"], json!([]));
+        db.claim_bot(&bot.id).unwrap().unwrap();
+        assert_eq!(db.chat_message_page(&chat, None, None, 1).unwrap()["queued_messages"], json!([]));
+    }
+
     #[test]
     fn task_status_projection_preserves_replies_and_raw_history() {
         let db = Db::open(":memory:").unwrap();

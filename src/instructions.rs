@@ -247,9 +247,18 @@ pub fn build(
         let mut messages = app.db.chat_messages(&run.chat_id)?;
         crate::voice::restore_context(&app.db, &mut messages)?;
         messages.retain(|message|message["kind"]!="task_progress");
-        let candidates:Vec<i64>=messages.iter().filter_map(|m|m["seq"].as_i64()).collect();
-        let hidden=crate::continuity::store::hidden_sources(&app.db,&run.chat_id,&candidates)?;
-        messages.retain(|m|!m["seq"].as_i64().is_some_and(|seq|hidden.contains(&seq)));
+        // Quotes can point outside the recent window or to a still-queued send.
+        let candidates: Vec<i64> = messages.iter()
+            .flat_map(|m| [m["seq"].as_i64(), m["reply_to"]["seq"].as_i64()])
+            .flatten()
+            .collect();
+        let hidden = crate::continuity::store::hidden_sources(&app.db, &run.chat_id, &candidates)?;
+        messages.retain_mut(|m| {
+            if m["reply_to"]["seq"].as_i64().is_some_and(|seq| hidden.contains(&seq)) {
+                m["reply_to"] = Value::Null;
+            }
+            !m["seq"].as_i64().is_some_and(|seq| hidden.contains(&seq))
+        });
         app.db.mark_chat_snapshot(
             run,
             messages
