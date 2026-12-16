@@ -6,6 +6,13 @@ must remain on its original tailnet, with Serve working. Away from that LAN,
 the client still needs a reachable route. A normal browser still uses its own
 DNS and network settings.
 
+On supported desktop clients, **Settings → Network** lists each advertised
+address and its latest check. When both paths work, look for **In use** on
+LAN and **Ready** on Tailscale. Client and server can use different adapters.
+Refresh the list after changing host configuration. If all LAN paths are
+unreachable, check client network access and the existing source restrictions
+before switching tailnets.
+
 The Linux helper is optional and disabled by default. It forwards TLS unchanged
 to this machine's dedicated [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)
 endpoint. The certificate and keys stay with Serve. Keep the original public
