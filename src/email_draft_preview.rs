@@ -28,27 +28,263 @@ fn addresses(v: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn attachment_metadata(v: &Value) -> Value {
-    json!(
-        v.as_array()
-            .into_iter()
+pub const ATTACHMENT_KEYS: &[&str] = &[
+    "attachments",
+    "attachment",
+    "attachment_ids",
+    "attachmentIds",
+    "attachment_id",
+    "attachmentId",
+];
+
+fn label<'a>(v: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names
+        .iter()
+        .filter_map(|k| v[*k].as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty() && s.len() <= 4096 && !s.to_ascii_lowercase().starts_with("data:"))
+}
+
+fn header<'a>(v: &'a Value, name: &str) -> Option<&'a str> {
+    let headers = &v["headers"];
+    if let Some(map) = headers.as_object() {
+        return map
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))?
+            .1
+            .as_str();
+    }
+    headers.as_array()?.iter().find_map(|h| {
+        h["name"]
+            .as_str()?
+            .eq_ignore_ascii_case(name)
+            .then(|| h["value"].as_str())
             .flatten()
-            .map(|a| {
-                let mut safe = serde_json::Map::new();
-                for key in ["id", "file_id", "artifact_id", "filename", "name", "mimeType", "contentType", "size"] {
-                    if a.get(key).is_some() {
-                        safe.insert(key.into(), a[key].clone());
-                    }
-                }
-                json!(safe)
-            })
-            .collect::<Vec<_>>()
+    })
+}
+
+fn parameter<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    s.split(';').skip(1).find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        let v = v.trim().trim_matches('"');
+        (k.trim().eq_ignore_ascii_case(key) && !v.is_empty() && v.len() <= 1024).then_some(v)
+    })
+}
+
+// Only bounded scalar metadata can enter a preview. Never clone a whole provider
+// field such as a Graph fileAttachment, a Gmail MIME body or a download URL.
+fn metadata(v: &Value) -> Value {
+    let mut out = json!({});
+    for (key, aliases) in [
+        ("id", &["id", "attachmentId", "attachment_id"][..]),
+        ("file_id", &["file_id", "fileId"][..]),
+        ("artifact_id", &["artifact_id", "artifactId"][..]),
+        ("filename", &["filename", "fileName", "file_name"][..]),
+        ("name", &["name"][..]),
+        ("mimeType", &["mimeType", "mime_type", "mimetype"][..]),
+        ("contentType", &["contentType", "content_type"][..]),
+    ] {
+        if let Some(s) = label(v, aliases) {
+            out[key] = json!(s);
+        } else if key == "id" || key.ends_with("_id") {
+            if let Some(n) = v[key].as_u64() {
+                out[key] = json!(n);
+            }
+        }
+    }
+    if out["id"].is_null() {
+        if let Some(id) = label(&v["body"], &["attachmentId", "attachment_id"]) {
+            out["id"] = json!(id);
+        }
+    }
+    if let Some(n) = ["size", "sizeBytes", "size_bytes", "file_size", "fileSize"]
+        .iter()
+        .map(|k| &v[*k])
+        .chain([&v["body"]["size"]])
+        .find_map(|n| n.as_u64().or_else(|| n.as_str()?.parse::<u64>().ok()))
+    {
+        out["size"] = json!(n);
+    }
+    let disposition = label(
+        v,
+        &["disposition", "contentDisposition", "content_disposition"],
     )
+    .or_else(|| header(v, "content-disposition"))
+    .unwrap_or("");
+    let role = disposition
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(role.as_str(), "inline" | "attachment") {
+        out["disposition"] = json!(role);
+    }
+    let content_type = header(v, "content-type").unwrap_or("");
+    if out["filename"].is_null() && out["name"].is_null() {
+        if let Some(name) =
+            parameter(disposition, "filename").or_else(|| parameter(content_type, "name"))
+        {
+            out["filename"] = json!(name);
+        }
+    }
+    if out["mimeType"].is_null() && out["contentType"].is_null() {
+        let mime = content_type.split(';').next().unwrap_or("").trim();
+        if !mime.is_empty() && mime.len() <= 256 {
+            out["mimeType"] = json!(mime);
+        }
+    }
+    if let Some(id) = label(v, &["contentId", "contentID", "content_id", "cid"])
+        .or_else(|| header(v, "content-id"))
+        .map(|s| s.trim().trim_matches(['<', '>']))
+        .filter(|s| !s.is_empty() && s.len() <= 1024)
+    {
+        out["contentId"] = json!(id);
+    }
+    if let Some(flag) = ["isInline", "is_inline", "inline"]
+        .iter()
+        .find_map(|k| v[*k].as_bool())
+    {
+        out["isInline"] = json!(flag);
+    } else if role == "inline" {
+        out["isInline"] = json!(true);
+    }
+    out
+}
+
+pub fn attachment(v: &Value) -> Value {
+    if v.is_object() {
+        return metadata(v);
+    }
+    if let Some(id) = v.as_u64() {
+        return json!({"id":id});
+    }
+    let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return json!({});
+    };
+    // A plain string may be either a filename or an opaque reference. Keep
+    // the latter distinct for the approval digest without exposing its value.
+    if s.len() <= 512
+        && !s.contains(['/', '\\', ':', '?', '#'])
+        && s.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && (1..=12).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    {
+        return json!({"filename":s});
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, s.as_bytes());
+    let id = digest
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    json!({"id":format!("sha256:{id}")})
+}
+
+fn flat(key: &str, value: &Value) -> Vec<Value> {
+    let rows = value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(value));
+    rows.iter()
+        .filter(|row| {
+            row.is_object() || row.is_u64() || row.as_str().is_some_and(|s| !s.trim().is_empty())
+        })
+        .map(|item| {
+            if !matches!(key, "attachments" | "attachment") {
+                if let Some(s) = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| s.len() <= 4096 && !s.contains(':'))
+                {
+                    return json!({"id":s});
+                }
+            }
+            attachment(item)
+        })
+        .collect()
+}
+
+fn mime_parts(part: &Value, depth: usize, out: &mut Vec<Value>) {
+    if depth > 16 || !part.is_object() {
+        return;
+    }
+    let row = metadata(part);
+    let mime = row["mimeType"]
+        .as_str()
+        .or_else(|| row["contentType"].as_str())
+        .unwrap_or("");
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let text =
+        matches!(mime.as_str(), "text/plain" | "text/html") || mime.starts_with("multipart/");
+    if row["filename"].is_string()
+        || row["name"].is_string()
+        || row["disposition"] == "attachment"
+        || (!text
+            && (row["id"].is_string() || row["contentId"].is_string() || row["isInline"] == true))
+    {
+        out.push(row);
+        // An attached message is one file. Its contents belong to that file.
+        return;
+    }
+    for child in part["parts"].as_array().into_iter().flatten() {
+        mime_parts(child, depth + 1, out);
+    }
+}
+
+/// Normalize only this message. Walking arbitrary JSON would import quoted or
+/// neighboring messages' attachments into a reply.
+pub fn attachments(v: &Value) -> Vec<Value> {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut parts = Vec::new();
+    for message in [v, &v["message"]] {
+        if !message.is_object() {
+            continue;
+        }
+        for &key in ATTACHMENT_KEYS {
+            if let Some(value) = message.get(key) {
+                rows.extend(flat(key, value));
+            }
+        }
+        mime_parts(&message["payload"], 0, &mut parts);
+    }
+    // Merge a flat summary with its MIME entry by stable ID, once per
+    // occurrence. Two copies of the same file still count as two attachments.
+    if !parts.is_empty() {
+        let mut by_id = std::collections::HashMap::<String, Vec<usize>>::new();
+        for (index, row) in rows.iter().enumerate().rev() {
+            if let Some(id) = row["id"].as_str() {
+                by_id.entry(id.to_owned()).or_default().push(index);
+            }
+        }
+        for part in parts {
+            let index = part["id"].as_str().and_then(|id| by_id.get_mut(id)?.pop());
+            if let Some(index) = index {
+                rows[index]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(part.as_object().unwrap().clone());
+            } else {
+                rows.push(part);
+            }
+        }
+    }
+    rows
 }
 
 /// Do not use a snippet/bodyPreview as the message being approved.
-fn full_email(v: &Value) -> Option<Value> {
-    let v = v.get("message").filter(|v| v.is_object()).unwrap_or(v);
+fn full_email(envelope: &Value) -> Option<Value> {
+    let v = envelope
+        .get("message")
+        .filter(|v| v.is_object())
+        .unwrap_or(envelope);
     let mut out = serde_json::Map::new();
     for (name, keys) in [
         ("to", &["to", "toRecipients", "recipients"][..]),
@@ -114,8 +350,24 @@ fn full_email(v: &Value) -> Option<Value> {
     }) {
         return None;
     }
-    if v["attachments"].is_array() {
-        fields["attachments"] = attachment_metadata(&v["attachments"]);
+    // The visible plain-text alternative can be clean while a recipient's
+    // mail client renders an HTML variant with an accidental search link.
+    if [envelope, &envelope["message"]].iter().any(|message| {
+        crate::connector_edits::EMAIL_BODY_KEYS
+            .iter()
+            .copied()
+            .filter_map(|key| message[key].as_str())
+            .chain(message["body"]["content"].as_str())
+            .any(crate::email_links::needs_review)
+    }) {
+        fields["search_link_review"] = json!(true);
+    }
+    let files = attachments(envelope);
+    if files.is_empty() && (v["hasAttachments"] == true || v["has_attachments"] == true) {
+        fields["has_attachments"] = json!(true);
+    }
+    if !files.is_empty() || v["attachments"].is_array() || envelope["attachments"].is_array() {
+        fields["attachments"] = json!(files);
     }
     for key in ["etag", "@odata.etag", "changeKey", "version", "historyId"] {
         if let Some(version) = v.get(key).filter(|v| v.is_string() || v.is_number()) {
@@ -188,22 +440,32 @@ pub fn resolve(c: &Connection, run: &str, args: &Value) -> Result<Option<Value>>
             }
             continue;
         }
-        if let Some(email) = matching(&event["text"], id, 0) {
+        let patch = targeted && tool.contains("update") && tool.contains("draft");
+        if let Some(mut email) = matching(&event["text"], id, 0) {
+            // Some update tools echo recipients and body, omitting the files
+            // supplied in the same operation. A returned list takes precedence.
+            if patch && email.get("attachments").is_none() && input["attachments"].is_array() {
+                email["attachments"] = json!(attachments(input));
+            }
             preview = Some(json!({"email":email,"source_event_seq":seq}));
-        } else if targeted && tool.contains("update") && tool.contains("draft") {
+        } else if patch {
             // A successful attachment-only patch does not erase a full body read.
             // Unknown patches require a new read, rather than a guessed preview.
-            let known = input.as_object().is_some_and(|m| {
-                m.keys()
-                    .all(|k| matches!(k.as_str(), "draftId" | "draft_id" | "attachments"))
-            });
+            let known = input["attachments"].is_array()
+                && input.as_object().is_some_and(|m| {
+                    m.keys()
+                        .all(|k| matches!(k.as_str(), "draftId" | "draft_id" | "attachments"))
+                });
             if !known {
                 preview = None;
                 continue;
             }
             if let Some(p) = preview.as_mut() {
-                if input["attachments"].is_array() {
-                    p["email"]["attachments"] = attachment_metadata(&input["attachments"]);
+                p["email"]["attachments"] = json!(attachments(input));
+                // The previous ETag predates this mutation.
+                if let Some(fields) = p["email"].as_object_mut() {
+                    fields.remove("provider_version");
+                    fields.remove("has_attachments");
                 }
                 p["source_event_seq"] = json!(seq);
             }
@@ -284,8 +546,21 @@ pub fn save_result(c: &Connection, card: &Value, result: &Value, failed: bool) -
                     .map(|(k, v)| {
                         (
                             k.clone(),
-                            if k == "attachments" {
-                                attachment_metadata(v)
+                            if ATTACHMENT_KEYS.contains(&k.as_str()) {
+                                let rows = flat(k, v);
+                                if v.is_array() {
+                                    json!(rows)
+                                } else {
+                                    rows.into_iter().next().unwrap_or(Value::Null)
+                                }
+                            } else if k == "payload" && v.is_object() {
+                                // Keep MIME metadata even when the original tree
+                                // was too deep for the generic envelope walker.
+                                let mut rows = Vec::new();
+                                mime_parts(v, 0, &mut rows);
+                                json!({"parts":rows})
+                            } else if k == "raw" {
+                                Value::Null
                             } else {
                                 safe(v, depth + 1, k == "text")
                             },
@@ -330,7 +605,7 @@ mod tests {
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "CREATE TABLE events(seq INTEGER PRIMARY KEY,run_id TEXT,kind TEXT,body TEXT);",
+            "CREATE TABLE events(seq INTEGER PRIMARY KEY,run_id TEXT,kind TEXT,body TEXT,created INTEGER);",
         )
         .unwrap();
         c
@@ -356,6 +631,138 @@ mod tests {
             json!({"id":"draft-1","toRecipients":["review@example.invalid"],"subject":"Exact draft","plaintextBody":"Full message","snippet":"Short"}),
             false,
         );
+    }
+
+    #[test]
+    fn flat_and_graph_attachments_keep_metadata_without_content_or_quoted_mail() {
+        let files = attachments(&json!({
+            "attachment":{"file_name":"paper.pdf","mime_type":"application/pdf",
+                "file_id":"paper-1","size_bytes":"42","content":"PRIVATE"},
+            "attachment_ids":["file-2"],
+            "message":{"attachments":[{"name":"logo.png","contentType":"image/png",
+                "contentId":"<logo@example.invalid>","isInline":true,"contentBytes":"PRIVATE",
+                "size":112,"@odata.mediaReadLink":"PRIVATE"}]},
+            "thread":{"messages":[{"attachments":[{"filename":"foreign.png"}]}]}
+        }));
+        assert_eq!(
+            files,
+            vec![
+                json!({"filename":"paper.pdf","mimeType":"application/pdf","file_id":"paper-1","size":42}),
+                json!({"id":"file-2"}),
+                json!({"name":"logo.png","contentType":"image/png","contentId":"logo@example.invalid","isInline":true,"size":112}),
+            ]
+        );
+        assert_eq!(
+            attachment(&json!("scope.pdf")),
+            json!({"filename":"scope.pdf"})
+        );
+        assert_eq!(
+            attachment(&json!({"name":{"content":"PRIVATE"},"url":"PRIVATE"})),
+            json!({})
+        );
+        assert_eq!(attachments(&json!({"attachment_ids":["a","a"]})).len(), 2);
+        let opaque = attachment(&json!("data:image/png;base64,PRIVATE"));
+        assert!(!opaque.to_string().contains("PRIVATE"));
+        assert_ne!(opaque, attachment(&json!("data:image/png;base64,OTHER")));
+    }
+
+    #[test]
+    fn gmail_mime_metadata_survives_saved_preview_without_copying_file_bytes() {
+        let c = db();
+        let draft = json!({"id":"draft-1","message":{
+            "to":["review@example.invalid"],"body":"Full message","raw":"PRIVATE",
+            "attachments":[{"attachment_id":"a","filename":"logo.png","data":"PRIVATE"}],
+            "payload":{"mimeType":"multipart/mixed","parts":[
+                {"mimeType":"text/plain","body":{"data":"PRIVATE"}},
+                {"mimeType":"multipart/related","parts":[
+                    {"mimeType":"text/html","headers":{"Content-Disposition":"inline"}},
+                    {"mimeType":"image/png","headers":[
+                        {"name":"content-ID","value":"<logo@example.invalid>"},
+                        {"name":"Content-Disposition","value":"Inline; filename=\"logo.png\""}
+                    ],"body":{"attachmentId":"a","size":120,"data":"PRIVATE"}}
+                ]},
+                {"mime_type":"application/pdf","headers":{"content-disposition":"attachment; filename=\"report.pdf\""},
+                    "body":{"attachment_id":"b","size":900,"content":"PRIVATE"}}
+            ]}
+        }});
+        let files = attachments(&draft);
+        assert_eq!(
+            files,
+            vec![
+                json!({"filename":"logo.png","id":"a","contentId":"logo@example.invalid","isInline":true,
+                "disposition":"inline","mimeType":"image/png","size":120}),
+                json!({"filename":"report.pdf","id":"b","disposition":"attachment","mimeType":"application/pdf","size":900}),
+            ]
+        );
+        let card = json!({"kind":"email","tool":"get_draft","run_id":"run","review_scope":args(),
+            "input":{"draftId":"draft-1","attachment":{"filename":"out.pdf","content":"PRIVATE"}}});
+        save_result(
+            &c,
+            &card,
+            &json!({"content":[{"type":"text","text":draft.to_string()}]}),
+            false,
+        )
+        .unwrap();
+        let stored: String = c
+            .query_row("SELECT body FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert!(!stored.contains("PRIVATE"));
+        let saved = resolve(&c, "run", &args()).unwrap().unwrap();
+        assert_eq!(saved["email"]["attachments"], json!(files));
+        assert_eq!(saved["email"]["body"]["text"], "Full message");
+    }
+
+    #[test]
+    fn updated_attachment_metadata_changes_contract_even_when_the_name_is_unchanged() {
+        let c = db();
+        read(&c);
+        let mut digests = Vec::new();
+        for id in ["one", "two"] {
+            receipt(
+                &c,
+                json!({"draftId":"draft-1","attachments":[{"file_id":id,"file_name":"updated.pdf","content":"PRIVATE"}]}),
+                "update_draft",
+                json!({"id":"draft-1","to":["review@example.invalid"],"body":"Complete message"}),
+                false,
+            );
+            let preview = resolve(&c, "run", &args()).unwrap().unwrap();
+            assert_eq!(
+                preview["email"]["attachments"][0],
+                json!({"file_id":id,"filename":"updated.pdf"})
+            );
+            digests.push(contract(&preview, &args())["digest"].clone());
+        }
+        assert_ne!(digests[0], digests[1]);
+        receipt(
+            &c,
+            json!({"draftId":"draft-1","attachments":[]}),
+            "update_draft",
+            json!({"id":"draft-1"}),
+            false,
+        );
+        assert_eq!(
+            resolve(&c, "run", &args()).unwrap().unwrap()["email"]["attachments"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn search_in_hidden_body_alternative_requires_review_but_attachment_contents_do_not() {
+        let wrapper = "<a href=\"https://www.google.com/search?q=10.0.0.1\">10.0.0.1</a>";
+        let mut draft = json!({"message":{"to":["review@example.invalid"],"plaintextBody":"Clean text",
+            "htmlBody":wrapper,"attachments":[{"content":wrapper}]}});
+        let fields = full_email(&draft).unwrap();
+        assert_eq!(fields["body"]["text"], "Clean text");
+        assert_eq!(fields["search_link_review"], true);
+        draft["message"]["htmlBody"] = json!("<p>Clean HTML</p>");
+        assert!(
+            full_email(&draft)
+                .unwrap()
+                .get("search_link_review")
+                .is_none()
+        );
+        draft["message"]["body"] = json!({"content":wrapper,"contentType":"HTML"});
+        assert_eq!(full_email(&draft).unwrap()["search_link_review"], true);
     }
     #[test]
     fn read_then_attachment_patch_keeps_complete_review_and_original_reference() {

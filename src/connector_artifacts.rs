@@ -228,6 +228,11 @@ pub fn record(c: &Connection, id: &str) -> Result<Value> {
             }
         }
     }
+    if value["kind"] == "email" && crate::email_outbox::outgoing(&json!({
+        "toolkit":value["connector"], "tool_name":value["tool"], "read_only":value["read_only"]
+    })) {
+        crate::email_outbox::describe(&mut value);
+    }
     value["body_resave_required"] = json!(value["kind"] == "email" && crate::connector_edits::validate_email_delivery(&value).is_err());
     value["review_requested"]=json!(c.query_row("SELECT EXISTS(SELECT 1 FROM chat_send_receipts WHERE request_id=?)",[id],|r|r.get::<_,bool>(0))?);
     if crate::connector_edits::read_only(&value) {
@@ -275,9 +280,22 @@ pub fn create(db: &Db, run: &Run, args: &Value) -> Result<String> {
         "Connector input too large for review"
     );
     let id = db::id();
-    let body = json!({"remote_precondition":args["remote_precondition"],"review_scope":{"origin":args["origin"],"account_key":args["account_key"],"connector_key":args["connector_key"]},"connector":service(args),"connection":str_at(args,&["connection","toolkit"]),"source":match args["origin"].as_str(){Some("claude-account")=>"Claude",Some("codex-account")=>"Codex",_=>"Kindred"},"tool":tool_name(args),"kind":kind(args),"title":title(args),"email_send":email_send(args),"retry_unknown":run.prompt.starts_with("Prepare a NEW email revision for my review.") && run.prompt.contains("This may already have been sent"),"account":str_at(args,&["account_name","account_id"]),"original_input":input(args),"input":input(args),"records":[],"forced":args["forced"]==true,"read_only":args["read_only"]==true,"display_read_only":args["read_only"]==true || (args["origin"]=="claude-account" && read_only_hint(args))});
+    let mut body = json!({"remote_precondition":args["remote_precondition"],"review_scope":{"origin":args["origin"],"account_key":args["account_key"],"connector_key":args["connector_key"]},"connector":service(args),"connection":str_at(args,&["connection","toolkit"]),"source":match args["origin"].as_str(){Some("claude-account")=>"Claude",Some("codex-account")=>"Codex",_=>"Kindred"},"tool":tool_name(args),"kind":kind(args),"title":title(args),"email_send":email_send(args),"retry_unknown":run.prompt.starts_with("Prepare a NEW email revision for my review.") && run.prompt.contains("This may already have been sent"),"account":str_at(args,&["account_name","account_id"]),"original_input":input(args),"input":input(args),"records":[],"forced":args["forced"]==true,"read_only":args["read_only"]==true,"display_read_only":args["read_only"]==true || (args["origin"]=="claude-account" && read_only_hint(args))});
+    let outgoing = crate::email_outbox::outgoing(args);
+    if outgoing {
+        // A follow-up can explicitly request an image during this same run.
+        let mut instructions = run.prompt.clone();
+        for follow_up in db.steered_texts(&run.id)? {
+            instructions.push('\n');
+            instructions.push_str(&follow_up);
+        }
+        crate::email_outbox::prepare(&mut body, &instructions);
+    }
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction()?;
+    if outgoing {
+        crate::email_outbox::capture_hints(&tx, &run.id, &mut body)?;
+    }
     crate::progress_updates::qualify(&tx,&run.id,"Use connected service")?;
     let progress_message_seq:i64=tx.query_row("SELECT CASE WHEN mode='summaries' AND phase='commentary' AND COALESCE(work_qualified,1)=1 THEN message_seq ELSE 0 END FROM message_progress WHERE run_id=? ORDER BY message_seq DESC LIMIT 1",[&run.id],|r|r.get(0)).optional()?.unwrap_or(0);
     tx.execute("INSERT INTO connector_artifacts(id,run_id,chat_id,bot_id,body,status,created,progress_message_seq) VALUES(?,?,?,?,?,'preparing',?,?)",params![id,run.id,run.chat_id,run.bot_id,body.to_string(),db::now(),progress_message_seq])?;
@@ -310,9 +328,16 @@ pub async fn review(
         set_status(&app.db, &id, "denied")?;
         return Err(error);
     }
-    if email_send(args) && crate::email_draft_preview::reference(input(args)).is_some() {
+    let mut force = force;
+    if crate::email_outbox::outgoing(args) {
         let card=record(&app.db.0.lock().unwrap(),&id)?;
-        if card["remote_draft_preview"] != true {
+        if card["email_prepared"] == true {
+            // Approval, editable card and provider all receive the same prepared payload.
+            let key = input_key(args);
+            args[key] = card["input"].clone();
+        }
+        force |= crate::email_outbox::requires_review(&card);
+        if email_send(args) && crate::email_draft_preview::reference(input(args)).is_some() && card["remote_draft_preview"] != true {
             let message="Load this remote draft with the same connection's full draft-read tool, then request sending it again. Kindred needs its recipients and complete body for review; do not repeat this send before reading it. Nothing was sent.";
             complete(&app.db,&id,&json!({"text":message,"failed":true}),true)?;
             anyhow::bail!(message);
@@ -370,6 +395,7 @@ pub fn dispatch(db: &Db, run: &Run, args: &Value) -> Result<()> {
     crate::connector_edits::validate_email_delivery(&card)?;
     ensure!(input(args) == &card["input"], "Connector inputs changed after review");
     let explicit: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM connector_artifacts f JOIN approvals a ON a.id=f.approval_id WHERE f.id=? AND a.status='approved')",[id],|r|r.get(0))?;
+    ensure!(explicit || !crate::email_outbox::requires_review(&card), "Review this email's attachments and links before sending. Nothing was sent.");
     if !explicit && (initiative || args["read_only"] != true || args["origin"] == "codex-account") {
         ensure!(
             crate::connector_policy::approval_override_locked(&c, &run.bot_id, args)?
@@ -410,6 +436,9 @@ fn received_email(value: &Value) -> Option<Value> {
                 return None;
             }
             let mime = part["mimeType"].as_str().unwrap_or("");
+            if part["filename"].as_str().is_some_and(|name| !name.is_empty()) {
+                return None;
+            }
             if matches!(mime, "text/plain" | "text/html") {
                 if let Some(data) = part["body"]["data"].as_str() {
                     if data.len() < 200_000 {
@@ -545,7 +574,14 @@ fn extract(value: &Value, out: &mut Vec<Value>, depth: usize) {
         return;
     };
     if let Some(email) = received_email(value) {
-        out.push(json!({"title":email["subject"].as_str().unwrap_or("Email without a subject"),"email":email_fields(&email),"fields":{"id":value["id"]},"lines":[]}));
+        let mut fields = email_fields(&email);
+        let attachments = crate::email_draft_preview::attachments(value);
+        if !attachments.is_empty() {
+            fields["attachments"] = json!(attachments);
+        } else if value["hasAttachments"] == true || value["has_attachments"] == true {
+            fields["has_attachments"] = json!(true);
+        }
+        out.push(json!({"title":email["subject"].as_str().unwrap_or("Email without a subject"),"email":fields,"fields":{"id":value["id"]},"lines":[]}));
         return;
     }
     let nested = value
@@ -701,12 +737,12 @@ pub fn update(app: &App, id: &str, v: &Value) -> Result<Value> {
         // lost responses. The source card UUID owns this send receipt.
         let request=id;
         let next=if v["fields"].as_object().is_some_and(|o|!o.is_empty()){crate::connector_edits::apply(&card,&v["fields"])?}else{card["input"].clone()};
-        let prompt=format!("Prepare a NEW email revision for my review. Do not send it without my new explicit approval. The earlier call is terminal and must not be replayed. {} Source card {} revision {}, connection {}, tool {}. Use these saved draft inputs, preserving attachments and recipients: {}",if unknown{"This may already have been sent; I checked the Sent folder and requested a fresh review."}else{"The earlier call did not dispatch."},id,revision,card["connection"].as_str().unwrap_or(""),card["tool"].as_str().unwrap_or(""),next);
+        let prompt=format!("Prepare a NEW email revision for my review. Do not send it without my new explicit approval. The earlier call is terminal and must not be replayed. {} Source card {} revision {}, connection {}, tool {}. Use these saved draft inputs, preserving recipients and intentional attachments. Leave out unused inline images from earlier signatures and check links against the intended addresses: {}",if unknown{"This may already have been sent; I checked the Sent folder and requested a fresh review."}else{"The earlier call did not dispatch."},id,revision,card["connection"].as_str().unwrap_or(""),card["tool"].as_str().unwrap_or(""),next);
         ensure!(prompt.len()<=64000,"This email is too large to request another review here. Ask your bot to prepare a new draft.");
         let runs=app.db.chat_send_request_mode(card["chat_id"].as_str().unwrap_or(""),&prompt,&[card["bot_id"].as_str().unwrap_or("").into()],&[],None,Some(request),"queue")?;
         return Ok(json!({"review_requested":true,"run_ids":runs,"source_artifact_id":id,"source_revision":revision,"delivery_unknown":unknown}));
     }
-    if matches!(action, "edit" | "remove_attachments") {
+    if matches!(action, "edit" | "remove_attachments" | "remove_selected_attachments") {
         let mut c = app.db.0.lock().unwrap();
         let tx = c.transaction()?;
         let mut card = record(&tx, &id)?;
@@ -714,20 +750,11 @@ pub fn update(app: &App, id: &str, v: &Value) -> Result<Value> {
             card["revision"] == revision && card["status"] == "pending",
             "This draft changed or is no longer waiting. Reload the current version."
         );
-        let next = if action == "remove_attachments" {
-            ensure!(card["kind"] == "email" && !crate::connector_edits::read_only(&card), "This is not an editable email");
-            let mut next = card["input"].clone();
-            let mut removed = false;
-            for path in ["/attachments", "/attachment_ids", "/message/attachments"] {
-                if let Some(value) = next.pointer_mut(path) {
-                    ensure!(value.is_array(), "This attachment format needs to be changed by the bot");
-                    removed |= !value.as_array().unwrap().is_empty();
-                    *value = json!([]);
-                }
-            }
-            ensure!(removed, "No removable attachments on this draft");
-            next
-        } else { crate::connector_edits::apply(&card, &v["fields"])? };
+        let next = if action == "edit" {
+            crate::connector_edits::apply(&card, &v["fields"])?
+        } else {
+            crate::email_outbox::edit_files(&card, v)?
+        };
         let approval = card["approval_id"].as_str().unwrap_or("").to_owned();
         let raw:String=tx.query_row("SELECT args FROM approvals WHERE id=? AND status='pending' AND run_id IN(SELECT id FROM runs WHERE status='awaiting_approval')",[&approval],|r|r.get(0)).context("This approval has ended")?;
         let mut args: Value = serde_json::from_str(&raw)?;
@@ -1356,6 +1383,131 @@ mod tests {
         assert!(!task.is_finished());
         update(&app,&id,&json!({"action":"deny","revision":card["revision"]})).unwrap();
         assert!(!task.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn generated_mail_repairs_before_review_and_removes_only_selected_files() {
+        let (app, bot, run, mut args, id) = fixture();
+        let rev = pending(&app, &run, &args);
+        // A standing send grant cannot authorize a questionable attachment batch.
+        update(&app,&id,&json!({"action":"approve","revision":rev,"choice":"always_allow_email"})).unwrap();
+        let mut attachments = vec![json!({"filename":"report.pdf","id":"keep"})];
+        for n in 1..=15 {
+            attachments.push(json!({"filename":format!("image{n:03}.png"),"isInline":true,"contentId":format!("old{n}")}));
+        }
+        attachments.push(json!({"name":"logo.png","id":"ambiguous"}));
+        args["input"] = json!({"to":["reader@example.invalid"],"body":"Use https://www.google.com/search?q=10.0.0.1&source=mail","thread_id":"same","attachments":attachments});
+        let id = create(&app.db, &run, &args).unwrap();
+        args["artifact_id"] = json!(id);
+        assert_eq!(crate::connector_policy::approval_override(&app.db,&bot.id,&args).unwrap(),Some(true));
+        set_status(&app.db,&id,"ready").unwrap();
+        let mut clean=args.clone();
+        clean["input"]=record(&app.db.0.lock().unwrap(),&id).unwrap()["input"].clone();
+        assert!(dispatch(&app.db,&run,&clean).unwrap_err().to_string().contains("Review this email"));
+        set_status(&app.db,&id,"preparing").unwrap();
+        let (a,b,r,mut request) = (app.clone(),bot.clone(),run.clone(),args.clone());
+        let task=tokio::spawn(async move {
+            assert!(review(&a,&b,&r,"claude_connector",&mut request,false).await.unwrap());
+            request
+        });
+        let card=tokio::time::timeout(std::time::Duration::from_secs(5),async {
+            loop {
+                let card=record(&app.db.0.lock().unwrap(),&id).unwrap();
+                if card["status"]=="pending"{break card;}
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(card["skipped_inline_images"],15);
+        assert_eq!(card["email"]["body"]["text"],"Use 10.0.0.1");
+        assert_eq!(card["email"]["attachments"].as_array().unwrap().len(),2);
+        assert_eq!(card["email"]["attachments"][1]["suspected_inline"],true);
+        let raw:String=app.db.0.lock().unwrap().query_row("SELECT args FROM approvals WHERE id=?",[card["approval_id"].as_str().unwrap()],|r|r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["input"],card["input"]);
+        let rev=card["revision"].clone();
+        for bad in [json!([]),json!([2]),json!([1,1]),json!([-1]),json!(["/to"])] {
+            assert!(update(&app,&id,&json!({"action":"remove_selected_attachments","indices":bad,"revision":rev})).is_err());
+        }
+        let next=update(&app,&id,&json!({"action":"remove_selected_attachments","indices":[1],"revision":rev})).unwrap();
+        assert_eq!(next["attachment_review"],false);
+        assert!(update(&app,&id,&json!({"action":"remove_selected_attachments","indices":[0],"revision":rev})).is_err());
+        update(&app,&id,&json!({"action":"approve","revision":next["revision"]})).unwrap();
+        let reviewed=task.await.unwrap();
+        assert_eq!(reviewed["input"],json!({"to":["reader@example.invalid"],"body":"Use 10.0.0.1","thread_id":"same","attachments":[{"filename":"report.pdf","id":"keep"}]}));
+        assert!(dispatch(&app.db,&run,&args).is_err());
+        dispatch(&app.db,&run,&reviewed).unwrap();
+    }
+
+    #[test]
+    fn draft_write_honors_image_requests_steered_after_the_original_prompt() {
+        let (app, _, run, mut args, _) = fixture();
+        app.db.event(&run.id, "followup_offered", json!({"messages":[{"text":"Include our logo too"}]})).unwrap();
+        args["tool_name"] = json!("GMAIL_CREATE_EMAIL_DRAFT");
+        args["input"] = json!({"to":"reader@example.invalid","plaintextBody":"At google.com/search?=10.0.0.1?=noise","attachment":{"name":"logo.png","isInline":true}});
+        let id = create(&app.db, &run, &args).unwrap();
+        let card = record(&app.db.0.lock().unwrap(), &id).unwrap();
+        assert_eq!(card["input"]["attachment"], args["input"]["attachment"]);
+        assert_eq!(card["email"]["body"]["text"], "At 10.0.0.1");
+        assert_eq!(card["attachment_review"], true);
+    }
+
+    #[test]
+    fn reply_ids_get_review_only_file_metadata_from_this_task_and_account() {
+        let (app,_,run,mut args,_)=fixture();
+        let mut read=args.clone();
+        read["tool_name"]=json!("get_message");
+        read["input"]=json!({"messageId":"earlier"});
+        let read_id=create(&app.db,&run,&read).unwrap();
+        complete(&app.db,&read_id,&json!({"subject":"Prior","from":"reader@example.invalid","body":"Earlier note",
+            "attachments":[{"id":"asset-a","filename":"logo.png","isInline":true,"contentBytes":"NEVER_DISPLAY"},
+            {"id":"asset-b","filename":"report.pdf"}]}),false).unwrap();
+        args["input"]=json!({"to":"reader@example.invalid","body":"Follow-up","attachment_ids":["asset-a","asset-b"]});
+        let id=create(&app.db,&run,&args).unwrap();
+        let card=record(&app.db.0.lock().unwrap(),&id).unwrap();
+        assert_eq!(card["input"],args["input"]);
+        assert_eq!(card["email"]["attachments"][0]["filename"],"logo.png");
+        assert_eq!(card["email"]["attachments"][0]["suspected_inline"],true);
+        assert_eq!(card["email"]["attachments"][1]["filename"],"report.pdf");
+        assert!(!card.to_string().contains("NEVER_DISPLAY"));
+        for key in ["origin","account_key","connector_key"] {
+            let mut other=args.clone();
+            other[key]=json!("different");
+            let other_id=create(&app.db,&run,&other).unwrap();
+            let other_card=record(&app.db.0.lock().unwrap(),&other_id).unwrap();
+            assert!(other_card["email"]["attachments"][0]["filename"].is_null());
+        }
+    }
+
+    #[test]
+    fn received_files_are_metadata_only_and_not_mistaken_for_the_message() {
+        let mut rows=Vec::new();
+        extract(&json!({"id":"mail","payload":{"headers":[{"name":"Subject","value":"Review"}],"parts":[
+            {"filename":"notes.txt","mimeType":"text/plain","body":{"data":"b3RoZXI","size":5}},
+            {"mimeType":"text/plain","body":{"data":"Ym9keQ"}},
+            {"filename":"logo.png","mimeType":"image/png","headers":[{"name":"Content-Disposition","value":"inline"}],"body":{"data":"PRIVATE"}}
+        ]}}),&mut rows,0);
+        assert_eq!(rows[0]["email"]["body"]["text"],"body");
+        assert_eq!(rows[0]["email"]["attachments"][0]["filename"],"notes.txt");
+        assert_eq!(rows[0]["email"]["attachments"][1]["isInline"],true);
+        assert!(!rows[0].to_string().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn remote_mail_with_an_address_search_cannot_be_edited_or_dispatched_unattended() {
+        let (app,_,run,mut args,_)=fixture();
+        args["input"]=json!({"draftId":"remote-mail"});
+        let mut read=args.clone();read["tool_name"]=json!("get_draft");
+        let read_id=create(&app.db,&run,&read).unwrap();
+        complete(&app.db,&read_id,&json!({"id":"remote-mail","to":["reader@example.invalid"],"plaintextBody":"Address","htmlBody":"<a href=\"https://google.com/search?q=10.0.0.1\">10.0.0.1</a>","attachments":[{"name":"report.pdf"}]}),false).unwrap();
+        let id=create(&app.db,&run,&args).unwrap();
+        args["artifact_id"]=json!(id);
+        let card=record(&app.db.0.lock().unwrap(),&id).unwrap();
+        assert_eq!(card["input"],json!({"draftId":"remote-mail"}));
+        assert_eq!(card["search_link_review"],true);
+        assert_eq!(card["attachment_review"],false);
+        set_status(&app.db,&id,"ready").unwrap();
+        assert!(dispatch(&app.db,&run,&args).unwrap_err().to_string().contains("Review this email"));
+        let rev=pending(&app,&run,&args);
+        assert!(update(&app,&id,&json!({"action":"remove_attachments","revision":rev})).is_err());
     }
 
     #[test]

@@ -139,6 +139,7 @@ pub const EMAIL_BODY_KEYS: &[&str] = &[
     "message_body",
     "body_text",
     "textBody",
+    "plaintextBody",
     "content",
     "message",
     "body_html",
@@ -160,7 +161,7 @@ pub fn opaque_email(value: &Value) -> bool {
 }
 pub fn html_body(value: &Value, key: &str) -> bool {
     matches!(key, "body_html" | "html_body" | "htmlBody")
-        || (!matches!(key, "body_text" | "textBody")
+        || (!matches!(key, "body_text" | "textBody" | "plaintextBody")
             && (value["is_html"] == true || value["body_type"] == "html"))
 }
 fn escaped_html(text: &str) -> String {
@@ -484,7 +485,7 @@ mod tests {
     #[test]
     fn email_body_alternatives_follow_reviewed_plain_text_and_keep_headers() {
         for alias in ["htmlBody", "html_body", "body_html"] {
-            let mut input = json!({"body":"Keep. DELETE.","textBody":"Keep. DELETE.","to":["a@example.invalid"],"cc":["c@example.invalid"],"bcc":["b@example.invalid"],"subject":"Review","replyThreadId":"thread","attachments":[{"id":"file"}]});
+            let mut input = json!({"body":"Keep. DELETE.","textBody":"Keep. DELETE.","plaintextBody":"Keep. DELETE.","to":["a@example.invalid"],"cc":["c@example.invalid"],"bcc":["b@example.invalid"],"subject":"Review","replyThreadId":"thread","attachments":[{"id":"file"}]});
             input[alias] = json!("<p><strong>Keep. DELETE.</strong></p>");
             let card = json!({"kind":"email","input":input});
             let headers = apply(&card, &json!({"subject":"New subject"})).unwrap();
@@ -502,6 +503,7 @@ mod tests {
                 "<p>Keep &lt;exact&gt; &amp; safe.<br>Signature retained</p>"
             );
             assert_eq!(next["textBody"], next["body"]);
+            assert_eq!(next["plaintextBody"], next["body"]);
             for key in ["to", "cc", "bcc", "subject", "replyThreadId", "attachments"] {
                 assert_eq!(next[key], input[key]);
             }

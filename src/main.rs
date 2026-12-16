@@ -48,6 +48,8 @@ mod connections;
 mod connector_artifacts;
 mod connector_edits;
 mod email_draft_preview;
+mod email_links;
+mod email_outbox;
 mod email_contacts;
 mod connector_policy;
 mod connector_records;
