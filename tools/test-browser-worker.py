@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('browser_driver', ROOT / 'deploy/browser-driver.py')
@@ -98,6 +99,11 @@ BOOTSTRAP = '''const {chromium} = require(process.argv[1]);
         return html(route,'<body>Invalid identifier request</body>');
       if(variant==='stalled')return route.fulfill({status:204,body:''});
       if(variant==='other')return html(route,'<script>location.replace("https://other.example.test/password")</script>');
+      if(variant==='slow')return html(route,passwordStep+`
+        <script>
+          document.forms[0].hidden=true;
+          setTimeout(()=>document.forms[0].hidden=false,5700);
+        </script>`);
       return html(route,passwordStep);
     }
     if(path==='/two-session'){
@@ -408,6 +414,15 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_login_result(self.driver)
         self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), ['/identifier','/two-session'])
 
+    def test_login_identifier_waits_for_a_slow_password_step(self):
+        script, approval = self.login_fixture('two', 'slow')
+        follow = self.driver.website_login(script, {
+            **approval, 'op':'login_identifier', 'username':'test@example.test'
+        })
+        self.assertEqual(follow['origin'], approval['origin'])
+        self.assertFalse(follow['username'])
+        self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), ['/identifier'])
+
     def test_login_identifier_rejects_changed_origin_or_stalled_step(self):
         for variant in ['other','stalled']:
             with self.subTest(variant=variant):
@@ -421,14 +436,37 @@ class BrowserTests(unittest.TestCase):
                                  'other.example.test' if variant == 'other' else 'login.example.test')
 
     def test_login_inspection_waits_for_delayed_fields_and_never_replays_submission(self):
-        from unittest.mock import patch
         script, request = self.login_page()
-        self.change_form('form.elements.pass.hidden=true;setTimeout(()=>form.elements.pass.hidden=false,500)')
+        self.change_form('form.elements.pass.hidden=true;setTimeout(()=>form.elements.pass.hidden=false,2400)')
         self.assertEqual(self.driver.website_login(script, {'op':'login_inspect'})['stamp'], request['stamp'])
-        with patch.object(self.driver, 'login_once', side_effect=module.BrowserUnavailable('navigation')) as attempt:
-            with self.assertRaises(module.BrowserUnavailable):
-                self.driver.website_login(script, request)
-            attempt.assert_called_once()
+        for op in ('login_identifier', 'login_submit'):
+            with patch.object(self.driver, 'login_once', side_effect=module.BrowserUnavailable('navigation')) as attempt:
+                with self.assertRaises(module.BrowserUnavailable):
+                    self.driver.website_login(script, {**request, 'op':op})
+                attempt.assert_called_once()
+
+    def test_login_inspection_recovers_from_focus_and_document_changes(self):
+        script, request = self.login_page()
+        inspect = {'op':'login_inspect'}
+        call = self.driver.call
+        # One immediate check, then a waiting check that loses focus and
+        # briefly sees no document before the same form becomes available.
+        transient = ['focus', 'focus', 'document']
+
+        def interrupted(method, params=None, session=None):
+            if method == 'Target.getTargets' and 'focus' in transient:
+                transient.remove('focus')
+                return {'targetInfos': []}
+            if method == 'Runtime.evaluate' and params['expression'] == 'document' and 'document' in transient:
+                transient.remove('document')
+                return {'result': {'type':'undefined'}, 'exceptionDetails': {}}
+            return call(method, params, session)
+
+        with patch.object(self.driver, 'call', side_effect=interrupted):
+            self.assertEqual(self.driver.website_login(script, {**inspect, 'wait':False}), {'reason':'not_focused'})
+            self.assertEqual(transient, ['focus', 'document'])
+            self.assertEqual(self.driver.website_login(script, inspect)['stamp'], request['stamp'])
+        self.assertEqual(transient, [])
 
     def test_login_inspection_returns_only_closed_reasons(self):
         for reason, change in [

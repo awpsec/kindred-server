@@ -287,40 +287,35 @@ class Driver:
         # separate owner handler opens a login driver with this script.
         if request['op'] != 'login_inspect':
             return self.login_once(source, request)
-        # Navigation, hydration and temporary loss of focus are common during
-        # sign-in. Retry only the read, never the approved submission.
-        deadline = time.monotonic() + (2 if request.get('wait', True) else 0)
+        return self.inspect_login(source, wait=request.get('wait', True))
+
+    def inspect_login(self, source, wait=True, expected_page=None):
+        # Keep card checks short. After the identifier, allow more time for
+        # same-tab navigation and hydration. Only the inspection can repeat.
+        deadline = time.monotonic() + (8 if expected_page else 3)
+        if expected_page:
+            time.sleep(0.15)
         while True:
             try:
-                result = self.login_once(source, request)
+                result = self.login_once(source, {'op': 'login_inspect'}, expected_page)
             except BrowserUnavailable as error:
                 if error.code not in ('navigation', 'not_focused'):
                     raise
                 result = {'reason': error.code}
-            if (result.get('reason') not in ('navigation', 'not_focused', 'no_password', 'identifier', 'loading')
-                    or time.monotonic() >= deadline):
+            pending = result.get('reason') in ('navigation', 'not_focused', 'no_password', 'identifier', 'loading')
+            if expected_page and result.get('step') == 'identifier':
+                pending = True
+            if not wait or not pending or time.monotonic() >= deadline:
                 return result
             time.sleep(0.15)
 
     def password_step(self, source, frame, origin):
         # Only the next page in the owner's original tab and website may
         # continue this approval. Never replay the identifier or a password.
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            time.sleep(.15)
-            try:
-                result = self.login_once(source, {'op': 'login_inspect'}, (frame, origin))
-            except BrowserUnavailable as error:
-                if error.code in ('navigation', 'not_focused'):
-                    continue
-                raise
-            if result.get('step') == 'identifier' or result.get('reason') in (
-                    'no_password', 'identifier', 'loading', 'not_focused'):
-                continue
-            if result.get('origin') == origin:
-                return result
-            break
-        raise BrowserUnavailable('authentication')
+        result = self.inspect_login(source, expected_page=(frame, origin))
+        if result.get('origin') != origin or result.get('step') == 'identifier':
+            raise BrowserUnavailable('authentication')
+        return result
 
     def login_once(self, source, request, expected_page=None):
         self.focus_page()
@@ -331,9 +326,12 @@ class Driver:
 
         # Bind both calls to the isolated world's Document object. A navigation
         # destroys that handle even if a new context reuses a numeric id.
-        document = self.call('Runtime.evaluate', {
+        handle = self.call('Runtime.evaluate', {
             'expression': 'document', 'contextId': self.context
-        }, self.session)['result']['objectId']
+        }, self.session)
+        document = handle.get('result', {}).get('objectId')
+        if 'exceptionDetails' in handle or not document:
+            raise BrowserUnavailable('navigation')
 
         def invoke(signature=None, login=None):
             result = self.call('Runtime.callFunctionOn', {
