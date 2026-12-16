@@ -56,6 +56,47 @@ fn preview(markdown: &str) -> String {
     }
     result
 }
+
+// System notifications can be visible outside the app. Use only fixed copy and
+// names from our catalog, never account labels, raw tools, inputs or draft text.
+fn approval_preview(tool: &str, args: &Value) -> String {
+    match tool {
+        "slack_reply" => "Slack reply ready for review.".into(),
+        "connector_configure" if args["request"] == "source_preference" => {
+            "Choose which connection to use.".into()
+        }
+        "connector_configure" | "claude_connector" | "codex_connector" | "connector_execute" => {
+            let service = crate::connector_artifacts::service(args);
+            let name = crate::connector_records::profile(&service).and_then(|p| p["name"].as_str());
+            if tool == "connector_configure" {
+                return match name {
+                    Some(name) => format!("Review permissions for {name}."),
+                    None => "Review connected app permissions.".into(),
+                };
+            }
+            let Some(name) = name else {
+                return "Review a connected app request.".into();
+            };
+            if crate::email_outbox::outgoing(args) {
+                format!("{name} draft ready for review.")
+            } else if args["read_only"] == true {
+                format!("Review a request to read from {name}.")
+            } else {
+                format!("Review an action in {name}.")
+            }
+        }
+        "guest_exec" => "Review a command before it runs.".into(),
+        "computer_open_url" => "Review a request to open a page.".into(),
+        "share_file" => "Review a file before sharing.".into(),
+        "chat_update" => "Review changes to the chat.".into(),
+        "bot_instructions_update" => "Review changes to bot instructions.".into(),
+        _ => match crate::progress_updates::work_title(tool) {
+            Some(title) => format!("{title} · Approval needed"),
+            None => "An action needs your approval.".into(),
+        },
+    }
+}
+
 impl Db {
     // Resolve only inside the authenticated workspace DB. Return routing metadata,
     // never bot-only conversation history or authentication instructions.
@@ -175,6 +216,20 @@ impl Db {
                 } else {
                     continue;
                 }
+            } else if kind == "approval" {
+                let event: Value = serde_json::from_str(&event)?;
+                let id = event["id"].as_str().unwrap_or("");
+                let Some((tool, args)) = c
+                    .query_row(
+                        "SELECT tool,args FROM approvals WHERE id=? AND run_id=? AND status='pending'",
+                        rusqlite::params![id, run_id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?
+                else {
+                    continue;
+                };
+                approval_preview(&tool, &serde_json::from_str(&args).unwrap_or_default())
             } else {
                 let event: Value = serde_json::from_str(&event)?;
                 let id = event["id"].as_str().unwrap_or("");
@@ -184,9 +239,7 @@ impl Db {
                     "user_action" => {
                         "SELECT title||': '||instructions FROM user_tasks WHERE id=? AND status='pending'"
                     }
-                    _ => {
-                        "SELECT 'Approval requested: '||tool FROM approvals WHERE id=? AND status='pending'"
-                    }
+                    _ => continue,
                 };
                 let Some(text) = c
                     .query_row(sql, [id], |r| r.get::<_, String>(0))
@@ -247,6 +300,45 @@ mod tests {
         assert_eq!(Db::open(":memory:").unwrap().notification_target(&seq.to_string()).unwrap()["unavailable"],true);
         assert_eq!(db.notification_target("99999999999999999999999999999999").unwrap()["unavailable"],true);assert!(db.notification_target("../123").is_err());
     }
+    #[test]
+    fn pending_approval_notification_names_the_service_without_exposing_the_draft() {
+        let db = Db::open(":memory:").unwrap();
+        let bot = crate::tests::bot(&db, "claude-code");
+        db.queue(&bot.id, "Review an email", 0).unwrap();
+        let run = db.claim_bot(&bot.id).unwrap().unwrap();
+        let cursor = db.notifications(None).unwrap()["cursor"].as_i64().unwrap();
+        let args = json!({
+            "connection": "claude.ai Gmail", "tool_name": "mcp__claude_ai_Gmail__send_email",
+            "account_name": "private@example.invalid",
+            "input": {"subject": "private subject", "body": "private draft"}
+        });
+        let id = db.request_approval(&run.id, "claude_connector", &args).unwrap();
+        db.event(&run.id, "approval", json!({"id":id})).unwrap();
+        let feed = db.notifications(Some(cursor)).unwrap();
+        let item = &feed["items"][0];
+        assert_eq!(item["kind"], "approval");
+        assert_eq!(item["run_id"], run.id);
+        assert_eq!(item["body"], "Gmail draft ready for review.");
+        assert!(!feed.to_string().contains("private"));
+        db.decide(&id, false).unwrap();
+        assert_eq!(db.notifications(Some(cursor)).unwrap()["items"], json!([]));
+    }
+
+    #[test]
+    fn approval_copy_uses_only_known_service_and_action_labels() {
+        for (tool, args, expected) in [
+            ("codex_connector", json!({"connection":"Outlook","tool_name":"outlook.send_mail"}), "Outlook draft ready for review."),
+            ("connector_execute", json!({"toolkit":"googlecalendar","read_only":true}), "Review a request to read from Google Calendar."),
+            ("claude_connector", json!({"connection":"claude.ai GitHub","tool_name":"private"}), "Review an action in GitHub."),
+            ("connector_configure", json!({"connection":"Gmail","request":"email_sending"}), "Review permissions for Gmail."),
+            ("slack_reply", json!({"text":"private"}), "Slack reply ready for review."),
+            ("claude_connector", json!({"connection":"private@example.invalid","tool_name":"send_email"}), "Review a connected app request."),
+            ("private_tool", Value::Null, "An action needs your approval."),
+        ] {
+            assert_eq!(approval_preview(tool, &args), expected);
+        }
+    }
+
     #[test]
     fn preview_keeps_message_without_markdown_or_link_destinations() {
         assert_eq!(
