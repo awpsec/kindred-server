@@ -1809,6 +1809,15 @@ fn static_assets<S: Clone + Send + Sync + 'static>() -> Router<S> {
             }),
         )
         .route(
+            "/connector-brands.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../ui/connector-brands.js"),
+                )
+            }),
+        )
+        .route(
             "/connector-cards.js",
             get(|| async {
                 (
