@@ -22,14 +22,14 @@ const artifacts=process.env.KINDRED_TEST_ARTIFACTS||path.resolve(__dirname,'../.
   await context.addInitScript(t=>sessionStorage.setItem('kindred-token',t),token);await p.goto(origin);
   const tile=p.locator('#pinned-bots').getByRole('button',{name:'#piper-izabella',exact:true});await tile.click();
   assert.equal(await p.locator('.participant-stack-header .participant-user').textContent(),'CZ');assert.equal(await p.locator('.participant-stack-header .participant-bot').count(),2);
-  for(const name of [pair.name,large.name]){
-   const stack=p.locator('#pinned-bots').getByRole('button',{name:'#'+name.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,''),exact:true}).locator('.participant-stack');
+  for(const name of ['#piper-izabella','#whole-team']){
+   const stack=p.locator('#pinned-bots').getByRole('button',{name,exact:true}).locator('.participant-stack');
    assert.equal(await stack.locator('.participant-user').textContent(),'CZ');
    assert(await stack.evaluate(n=>{const r=n.getBoundingClientRect(),tile=n.parentElement.getBoundingClientRect();return r.left>=tile.left&&r.right<=tile.right&&r.top>=tile.top&&r.bottom<=tile.bottom&&[...n.children].every(c=>{const b=c.getBoundingClientRect();return b.left>=r.left&&b.right<=r.right&&b.top>=r.top&&b.bottom<=r.bottom;});}));
    assert(await stack.evaluate(n=>{const boxes=[...n.children].map(c=>c.getBoundingClientRect());return boxes.every((a,i)=>boxes.every((b,j)=>i===j||a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top));}),'Participant faces and counts must not overlap');
   }
   assert.equal(await p.locator('#pinned-bots .participant-more').textContent(),'+4');
-  const groups=p.locator('.group-message');assert.equal(await groups.count(),3);assert.equal(await groups.first().locator('.message-avatar').count(),0);assert.equal(await groups.nth(1).locator('.message-avatar').count(),1);
+  const groups=p.locator('.group-message');await groups.last().waitFor();assert.equal(await groups.count(),3);assert.equal(await groups.first().locator('.message-avatar').count(),0);assert.equal(await groups.nth(1).locator('.message-avatar').count(),1);
   assert.equal(await p.locator('.message-author .buddy').count(),0);
   assert(await groups.first().evaluate(n=>{const tail=n.nextElementSibling,a=tail.querySelector('.message-avatar').getBoundingClientRect(),name=n.querySelector('.message-author').getBoundingClientRect(),first=n.querySelector('.message-bubble').getBoundingClientRect(),last=tail.querySelector('.message-bubble').getBoundingClientRect();return a.right<=name.left&&name.bottom<=first.top+1&&a.left<last.left&&Math.abs(a.bottom-last.bottom)<=1;}));
   assert.equal(await p.locator('.message-row.user').count(),1);
