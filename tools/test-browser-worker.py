@@ -357,6 +357,20 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), [])
         return script, {'origin':info['origin'], 'stamp':info['stamp']}
 
+    def test_login_icon_is_local_raster_and_never_in_a_passive_hint(self):
+        script, approval = self.login_fixture('docmost', 'icon')
+        self.driver.evaluate("""(()=>{
+            const link=document.createElement('link'),canvas=document.createElement('canvas');
+            canvas.width=canvas.height=16;link.rel='icon';link.href=canvas.toDataURL();
+            document.head.append(link);return true;
+        })()""")
+        observed = self.driver.website_login(script, {'op':'login_inspect'})
+        self.assertEqual(observed['stamp'], approval['stamp'])
+        self.assertTrue(observed['icon'].startswith('data:image/png;base64,iVBORw0KGgo'))
+        self.assertNotIn('icon', self.driver.website_login(script, {'op':'login_inspect','wait':False}))
+        self.driver.evaluate("""document.querySelector('link[rel=icon]').href='https://other.example.test/favicon.ico'""")
+        self.assertNotIn('icon', self.driver.website_login(script, {'op':'login_inspect'}))
+
     def test_docmost_private_sign_in(self):
         for variant in ['empty', 'wrapper', 'legacy', 'mfa', 'redirect', 'invalid', 'unknown']:
             with self.subTest(variant=variant):

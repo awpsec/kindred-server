@@ -111,6 +111,36 @@ async function websiteLogin(expected, login) {
   };
   const entry = inspect();
   if (typeof entry === 'string') return login ? false : entry;
+  if (expected === 'site-icon' && !login) {
+    // Only display a small raster image. Never return a guest URL, render a
+    // site-provided SVG in Kindred, or contact an external favicon service.
+    try {
+      const link = document.querySelector('link[rel~="icon" i][href]');
+      const url = new URL(link?.href || '/favicon.ico',location.origin);
+      let blob;
+      if (url.protocol === 'data:' && /^data:image\/png;base64,/i.test(url.href) && url.href.length < 12000) {
+        blob = await (await fetch(url.href)).blob();
+      } else {
+        if (url.origin !== location.origin || url.username || url.password) return null;
+        // Arbitrary link paths must already be cached. The only network
+        // fallback is the conventional, fixed favicon path without cookies.
+        const response = await fetch(url.href,{
+          mode:'same-origin',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',
+          cache:url.pathname === '/favicon.ico' && !url.search ? 'force-cache' : 'only-if-cached',
+          signal:AbortSignal.timeout(350)
+        });
+        if (!response.ok || !/^image\/(?:png|webp|x-icon|vnd.microsoft.icon|jpeg)\b/i.test(response.headers.get('content-type')||''))return null;
+        const size=Number(response.headers.get('content-length'));
+        if (!size || size>131072) return null;
+        blob=await response.blob();
+      }
+      if (blob.size>131072) return null;
+      const bitmap=await createImageBitmap(blob,{resizeWidth:32,resizeHeight:32});
+      const canvas=document.createElement('canvas');canvas.width=canvas.height=32;
+      canvas.getContext('2d').drawImage(bitmap,0,0);bitmap.close();
+      return canvas.toDataURL('image/png');
+    } catch { return null; }
+  }
   if (!login) return entry.signature;
   if (JSON.stringify(entry.signature) !== JSON.stringify(expected)) return false;
   const {form, user, password, submit} = entry;

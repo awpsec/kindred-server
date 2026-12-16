@@ -297,7 +297,8 @@ class Driver:
             time.sleep(0.15)
         while True:
             try:
-                result = self.login_once(source, {'op': 'login_inspect'}, expected_page)
+                result = self.login_once(source, {'op': 'login_inspect',
+                    'icon': wait and expected_page is None}, expected_page)
             except BrowserUnavailable as error:
                 if error.code not in ('navigation', 'not_focused'):
                     raise
@@ -363,6 +364,10 @@ class Driver:
             receipt = {'origin': signature[0], 'username': signature[1], 'stamp': stamp}
             if signature[2] != 'native':
                 receipt['step'] = signature[2]
+            if request.get('icon'):
+                icon = invoke('site-icon')
+                if isinstance(icon, str) and len(icon) <= 12000 and icon.startswith('data:image/png;base64,'):
+                    receipt['icon'] = icon
             return receipt
         if request.get('origin') != signature[0] or request.get('stamp') != stamp:
             raise BrowserUnavailable('navigation')

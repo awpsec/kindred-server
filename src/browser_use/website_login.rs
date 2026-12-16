@@ -35,6 +35,7 @@ enum Action {
         username: String,
         password: String,
         vault: Option<Version>,
+        correction: Option<uuid::Uuid>,
     },
 }
 impl Action {
@@ -148,7 +149,23 @@ fn inspected(value: &Value) -> Result<Value> {
         );
         receipt["step"] = step.clone();
     }
+    if let Some(icon) = value["icon"].as_str().filter(|s| valid_icon(s)) {
+        receipt["icon"] = json!(icon);
+    }
     Ok(receipt)
+}
+
+// Only the dedicated owner inspection can show a re-encoded 32px PNG.
+// Never forward a remote URL or any site-provided markup.
+fn valid_icon(value: &str) -> bool {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let Some(encoded) = value.strip_prefix("data:image/png;base64,") else {
+        return false;
+    };
+    value.len() <= 12000
+        && STANDARD.decode(encoded).is_ok_and(|bytes| {
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x20\0\0\0\x20")
+        })
 }
 
 fn reserve(app: &Shared, task: &UserTask, vault: Option<&Version>) -> Result<()> {
@@ -164,6 +181,45 @@ fn reserve(app: &Shared, task: &UserTask, vault: Option<&Version>) -> Result<()>
         AND (?4 IS NULL OR EXISTS(SELECT 1 FROM login_vault WHERE scope=?4 AND revision=?5 AND envelope IS NOT NULL))",
         rusqlite::params![task.id,task.bot_id,task.run_id,scope,revision])?==1,
         "Sign-in was already attempted or the request or saved login changed. Check the computer.");
+    Ok(())
+}
+
+// A definitive decline is different from losing contact with the guest.
+// Keep the original claim spent. Only the owner holding the rejection may
+// submit a correction, against the same document, once per decline.
+fn decline(app: &Shared, task: &UserTask, stamp: &str) -> Result<Value> {
+    let correction = uuid::Uuid::new_v4().to_string();
+    let c = app.db.0.lock().unwrap();
+    c.execute(
+        "INSERT INTO user_task_login_correction(task_id,stamp,correction) VALUES(?1,?2,?3)",
+        rusqlite::params![task.id, stamp, correction],
+    )?;
+    Ok(json!({"status":"declined","correction":correction}))
+}
+
+fn claim_correction(
+    app: &Shared,
+    task: &UserTask,
+    stamp: &str,
+    correction: &uuid::Uuid,
+) -> Result<()> {
+    let c = app.db.0.lock().unwrap();
+    ensure!(
+        c.execute(
+            "DELETE FROM user_task_login_correction WHERE task_id=?1 AND stamp=?2 AND correction=?3
+        AND EXISTS(SELECT 1 FROM user_tasks t JOIN runs r ON t.run_id=r.id
+        WHERE t.id=?1 AND t.bot_id=?4 AND t.run_id=?5 AND r.bot_id=t.bot_id
+        AND t.status='pending' AND r.status='awaiting_user')",
+            rusqlite::params![
+                task.id,
+                stamp,
+                correction.to_string(),
+                task.bot_id,
+                task.run_id
+            ],
+        )? == 1,
+        UNCERTAIN
+    );
     Ok(())
 }
 
@@ -206,7 +262,16 @@ pub(crate) async fn handle(
     }
     // Once an attempt is claimed, even a transport error may mean it was
     // delivered. Don't invite the owner to unlock or submit a second time.
-    if attempted(&app, &task)? {
+    if attempted(&app, &task)?
+        && !matches!(
+            request.action,
+            Action::Submit {
+                correction: Some(_),
+                vault: None,
+                ..
+            }
+        )
+    {
         if !read_only {
             return Err(Error::with_status(StatusCode::CONFLICT, UNCERTAIN));
         }
@@ -240,6 +305,7 @@ pub(crate) async fn handle(
         username,
         password,
         vault,
+        correction,
     } = &request.action
     else {
         return Ok(Json(observed));
@@ -250,9 +316,19 @@ pub(crate) async fn handle(
     {
         return Err(Error::with_status(StatusCode::PRECONDITION_FAILED, CHANGED));
     }
-    reserve(&app, &task, vault.as_ref())?;
+    if let Some(id) = correction {
+        // Only a fresh manual entry can correct a rejected login. There is
+        // no equivalent transition for codes, MFA, or ambiguous submissions.
+        if vault.is_some() || observed["step"] != "docmost" {
+            return Err(Error::with_status(StatusCode::CONFLICT, UNCERTAIN));
+        }
+        claim_correction(&app, &task, stamp, id)?;
+    } else {
+        reserve(&app, &task, vault.as_ref())?;
+    }
     // One claim covers both steps. Only the identifier reaches the guest
     // until it verifies a password form on the original site and tab.
+    let observed_docmost = observed["step"] == "docmost";
     let target = if observed["step"] == "identifier" {
         let next = browser
             .request(json!({"op":"login_identifier","origin":origin,
@@ -281,12 +357,13 @@ pub(crate) async fn handle(
         .await
         .map_err(|_| anyhow::anyhow!(UNCERTAIN))?;
     if reply["submitted"] != true {
-        // A recognized Docmost challenge or rejection is terminal for this
-        // approval. Keep control with the owner and never relay site errors.
+        // Keep control with the owner and never relay site errors.
         if target["step"] == "docmost" && reply["submitted"] == false {
             match reply["reason"].as_str() {
                 Some("verification") => return Ok(Json(json!({"status":"verification"}))),
-                Some("declined") => return Ok(Json(json!({"status":"declined"}))),
+                Some("declined") if observed_docmost => {
+                    return Ok(Json(decline(&app, &task, stamp)?));
+                }
                 _ => {}
             }
         }
@@ -295,7 +372,11 @@ pub(crate) async fn handle(
     app.db
         .ready_user_task(&task, slot, "done")
         .map_err(|_| anyhow::anyhow!(UNCERTAIN))?;
-    Ok(Json(json!({"status":"ready"})))
+    // Native form submission only confirms delivery. The dedicated adapter
+    // also checks the site’s positive response before returning success.
+    Ok(Json(
+        json!({"status":"ready","verified":target["step"] == "docmost"}),
+    ))
 }
 
 #[cfg(test)]
@@ -381,7 +462,11 @@ mod tests {
             inspection_reason(&json!({"reason":null})),
             Some("unsupported")
         );
+        assert!(!valid_icon("https://example.test/favicon.ico"));
+        assert!(!valid_icon("data:image/svg+xml;base64,AAAA"));
+        assert!(!valid_icon("data:image/png;base64,AAAA"));
         let mut extra = observed.clone();
+        extra["icon"] = json!("https://example.test/favicon.ico");
         extra["other"] = body["password"].clone();
         assert_eq!(inspected(&extra).unwrap(), observed);
         assert!(inspected(&body).is_err());
@@ -435,6 +520,30 @@ mod tests {
         assert!(attempted(&app, &task).unwrap());
         assert!(reserve(&app, &task, None).is_err());
         assert!(reserve(&app, &task, Some(&current)).is_err());
+    }
+
+    #[test]
+    fn a_decline_allows_an_explicit_correction_only_on_the_original_page() {
+        let (app, task, body) = paused("signin");
+        let stamp = body["stamp"].as_str().unwrap();
+        reserve(&app, &task, None).unwrap();
+        let random = uuid::Uuid::new_v4();
+        assert!(claim_correction(&app, &task, stamp, &random).is_err());
+        let result = decline(&app, &task, stamp).unwrap();
+        let id = uuid::Uuid::parse_str(result["correction"].as_str().unwrap()).unwrap();
+        assert_eq!(result["status"], "declined");
+        assert!(attempted(&app, &task).unwrap());
+        assert!(reserve(&app, &task, None).is_err());
+        assert!(claim_correction(&app, &task, &"b".repeat(64), &id).is_err());
+        assert!(claim_correction(&app, &task, stamp, &random).is_err());
+        claim_correction(&app, &task, stamp, &id).unwrap();
+        assert!(claim_correction(&app, &task, stamp, &id).is_err());
+        let next = decline(&app, &task, stamp).unwrap();
+        assert_ne!(next["correction"], result["correction"]);
+        assert!(claim_correction(&app, &task, stamp, &id).is_err());
+        app.db.cancel(&task.run_id).unwrap();
+        let fresh = uuid::Uuid::parse_str(next["correction"].as_str().unwrap()).unwrap();
+        assert!(claim_correction(&app, &task, stamp, &fresh).is_err());
     }
 
     #[tokio::test]

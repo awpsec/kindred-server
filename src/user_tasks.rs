@@ -37,6 +37,9 @@ pub fn migrate(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS user_tasks(id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(id),bot_id TEXT NOT NULL REFERENCES bots(id),title TEXT NOT NULL,instructions TEXT NOT NULL,status TEXT NOT NULL,outcome TEXT NOT NULL DEFAULT '',created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS user_task_auth(task_id TEXT PRIMARY KEY REFERENCES user_tasks(id) ON DELETE CASCADE,metadata TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS user_task_code_attempt(task_id TEXT PRIMARY KEY REFERENCES user_tasks(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS user_task_login_correction(
+            task_id TEXT PRIMARY KEY REFERENCES user_task_code_attempt(task_id) ON DELETE CASCADE,
+            stamp TEXT NOT NULL, correction TEXT NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS user_tasks_pending ON user_tasks(run_id) WHERE status IN ('pending','ready');
         UPDATE user_tasks SET status='expired' WHERE status IN ('pending','ready');")?;
     Ok(())
