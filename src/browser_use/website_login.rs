@@ -37,6 +37,14 @@ enum Action {
         vault: Option<Version>,
     },
 }
+impl Action {
+    fn inspection(&self) -> Value {
+        // Cards have a short screen lease and can recheck later. Only an
+        // explicit inspection should wait for the page to finish loading.
+        json!({"op":"login_inspect","wait":matches!(self, Self::Inspect {})})
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Version {
@@ -169,11 +177,11 @@ pub(crate) async fn handle(
     let task = waiting(&app, &id, &request)?;
     validate(&request.action)?;
     let preview = matches!(request.action, Action::Check {});
-    let inspect = preview || matches!(request.action, Action::Inspect {});
+    let read_only = !matches!(request.action, Action::Submit { .. });
     // Report closed, owner-only states. Even a malformed guest response must
     // never turn into UI text or a partially usable sign-in approval.
     let blocked = |reason: &str| {
-        if inspect {
+        if read_only {
             Ok(Json(json!({"status":"unavailable","reason":reason})))
         } else {
             Err(Error::with_status(StatusCode::PRECONDITION_FAILED, CHANGED))
@@ -199,7 +207,7 @@ pub(crate) async fn handle(
     // Once an attempt is claimed, even a transport error may mean it was
     // delivered. Don't invite the owner to unlock or submit a second time.
     if attempted(&app, &task)? {
-        if !inspect {
+        if !read_only {
             return Err(Error::with_status(StatusCode::CONFLICT, UNCERTAIN));
         }
         return blocked("attempted");
@@ -208,9 +216,7 @@ pub(crate) async fn handle(
     // connection. Drop the private driver on timeout, before any submission.
     let inspect_page = async {
         let mut browser = GuestBrowser::login(&app, &task.bot_id, slot).await?;
-        let reply = browser
-            .request(json!({"op":"login_inspect","wait":inspect}))
-            .await?;
+        let reply = browser.request(request.action.inspection()).await?;
         Ok::<_, anyhow::Error>((browser, reply))
     };
     let limit = Duration::from_secs(if preview { 6 } else { 25 });
@@ -315,6 +321,22 @@ mod tests {
             .unwrap();
         let body = json!({"run_id":run.id,"bot_id":bot.id,"action":"submit","origin":"https://login.example.test","stamp":"a".repeat(64),"username":"owner@example.test","password":"fixture-only-112"});
         (app, task, body)
+    }
+
+    #[test]
+    fn only_explicit_inspection_waits_for_page_load() {
+        let (_, _, body) = paused("signin");
+        let submit = serde_json::from_value::<Request>(body).unwrap().action;
+        for (action, wait) in [
+            (Action::Check {}, false),
+            (Action::Inspect {}, true),
+            (submit, false),
+        ] {
+            assert_eq!(
+                action.inspection(),
+                json!({"op":"login_inspect","wait":wait})
+            );
+        }
     }
 
     #[test]
