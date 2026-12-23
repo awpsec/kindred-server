@@ -66,6 +66,9 @@ class ExpiredClaudeSignIn(unittest.TestCase):
                 self.assertFalse(stale['connected']);self.assertTrue(stale['expired'])
                 self.assertIn('Reconnect', stale['message'])
                 self.assertNotIn('never-returned', json.dumps(stale))
+                # Unreadable CLI output is not evidence that the session expired.
+                binary.write_text("#!/usr/bin/python3\nprint('unexpected output')\n")
+                self.assertFalse(bridge.account('claude-code','account',{})['expired'])
 
 USAGE_REPLY={'subscription_type':'max','rate_limits_available':True,'rate_limits':{
     'five_hour':{'utilization':27,'resets_at':'2026-12-09T06:40:00.534347+00:00'},

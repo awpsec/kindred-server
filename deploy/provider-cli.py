@@ -582,7 +582,7 @@ def account(provider, action, payload):
             return {'origin': 'claude-account', 'account_key': identity, 'data': asyncio.run(claude_connectors(env))}
         # Claude keeps its saved sign-in after a session expires. Only its
         # presence is checked; the bridge never reads credential contents.
-        expired = not connected and (Path(env['CLAUDE_CONFIG_DIR']) / '.credentials.json').is_file()
+        expired = data.get('loggedIn') is False and (Path(env['CLAUDE_CONFIG_DIR']) / '.credentials.json').is_file()
         answer = {'installed': True, 'connected': connected, 'expired': expired, 'account_key': identity, 'kind': 'subscription' if subscription else 'official-cli',
                   'message': 'Claude sign-in is saved for this profile. Tasks verify live access; reconnect if a task reports an expired session.' if connected else
                              'Your Claude sign-in expired. Reconnect to keep using this account. Your bots and settings stay as they are.' if expired else
