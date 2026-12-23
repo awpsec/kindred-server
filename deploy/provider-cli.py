@@ -580,8 +580,13 @@ def account(provider, action, payload):
         if action == 'connectors':
             if not identity: raise RuntimeError('Sign in to a Claude account first.')
             return {'origin': 'claude-account', 'account_key': identity, 'data': asyncio.run(claude_connectors(env))}
-        answer = {'installed': True, 'connected': connected, 'account_key': identity, 'kind': 'subscription' if subscription else 'official-cli',
-                  'message': 'Claude sign-in is saved for this profile. Tasks verify live access; reconnect if a task reports an expired session.' if connected else 'Sign in with Claude in your browser to connect this profile’s bots.',
+        # Claude keeps its saved sign-in after a session expires. Only its
+        # presence is checked; the bridge never reads credential contents.
+        expired = not connected and (Path(env['CLAUDE_CONFIG_DIR']) / '.credentials.json').is_file()
+        answer = {'installed': True, 'connected': connected, 'expired': expired, 'account_key': identity, 'kind': 'subscription' if subscription else 'official-cli',
+                  'message': 'Claude sign-in is saved for this profile. Tasks verify live access; reconnect if a task reports an expired session.' if connected else
+                             'Your Claude sign-in expired. Reconnect to keep using this account. Your bots and settings stay as they are.' if expired else
+                             'Sign in with Claude in your browser to connect this profile’s bots.',
                   'data': claude_models(env) if action == 'models' and connected else [],
                   'usage_message': 'Claude did not report plan limits just now. Check your Claude usage page.',
                   'usage_url': 'https://claude.ai/settings/usage'}

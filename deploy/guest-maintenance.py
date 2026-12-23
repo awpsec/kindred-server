@@ -287,11 +287,17 @@ def step(items, name, log, report, command, timeout, version=lambda: ''):
 
 
 def update_providers(items, log, report):
-    # Kindred's own bridge ships with this job; it is local and must succeed.
-    temporary = BRIDGE.with_suffix('.update')
-    temporary.write_text(PROVIDER_BRIDGE)
-    temporary.chmod(0o755)
-    os.replace(temporary, BRIDGE)
+    # Kindred's own helpers ship with this job; they are local and must succeed.
+    # The sign-in helper moves with the bridge: an old one cannot read the
+    # sign-in link printed by the Claude Code this job installs.
+    for name, source, mode in (('provider-cli.py', PROVIDER_BRIDGE, 0o755),
+                               ('provider-login.py', PROVIDER_LOGIN, 0o755),
+                               ('provider-connectors.py', PROVIDER_CONNECTORS, 0o644)):
+        target = BRIDGE.with_name(name)
+        temporary = target.with_suffix('.update')
+        temporary.write_text(source)
+        temporary.chmod(mode)
+        os.replace(temporary, target)
     with tempfile.TemporaryDirectory(prefix='kindred-providers-') as directory:
         root = Path(directory)
         (root / 'download-codex.py').write_text(CODEX_DOWNLOADER)

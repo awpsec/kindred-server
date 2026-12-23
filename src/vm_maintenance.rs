@@ -429,11 +429,13 @@ async fn guest(app: &App, operation: &str, job: Option<&str>) -> Result<Value> {
     // The loader supplies its own exact source to the durable guest worker.
     cmd.arg(format!("sudo -n python3 -c 'import sys; SOURCE=sys.stdin.read(); exec(compile(SOURCE,\"kindred-maintenance\",\"exec\"))' {action}"));
     let source = format!(
-        "CODEX_DOWNLOADER={}\nCODEX_CHECKER={}\nHARNESS_UPDATER={}\nPROVIDER_BRIDGE={}\n{}",
+        "CODEX_DOWNLOADER={}\nCODEX_CHECKER={}\nHARNESS_UPDATER={}\nPROVIDER_BRIDGE={}\nPROVIDER_LOGIN={}\nPROVIDER_CONNECTORS={}\n{}",
         serde_json::to_string(include_str!("../deploy/download-codex.py"))?,
         serde_json::to_string(include_str!("../deploy/check-codex.py"))?,
         serde_json::to_string(include_str!("../deploy/update-harnesses.py"))?,
         serde_json::to_string(include_str!("../deploy/provider-cli.py"))?,
+        serde_json::to_string(include_str!("../deploy/provider-login.py"))?,
+        serde_json::to_string(include_str!("../deploy/provider-connectors.py"))?,
         HELPER
     );
     let out = vm::capture(cmd, Some(source.into_bytes()), 50, 16384).await?;

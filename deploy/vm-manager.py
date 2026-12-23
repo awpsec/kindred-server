@@ -424,34 +424,48 @@ def start(root, profile, migration_check=False):
         launch(root,args)
     return settings
 
-# Update only Kindred's bridge, not provider packages, credentials or VM data.
+# Update only Kindred's own provider helpers, not provider packages, credentials
+# or VM data. Sign-in and connector helpers ship with the bridge: an old login
+# helper cannot read the sign-in link a newer Claude Code prints.
+PROVIDER_HELPERS = (('provider-cli.py', 0o755), ('provider-login.py', 0o755), ('provider-connectors.py', 0o644))
 PROVIDER_HELPER_UPDATE = r"""
 import hashlib,json,os,pathlib,shutil,sys,tempfile
-payload=json.load(sys.stdin)
-data=payload['source'].encode('utf-8')
-assert hashlib.sha256(data).hexdigest()==payload['sha256']
-compile(data,'provider-cli.py','exec')
-root=pathlib.Path(sys.argv[1]);target=root/'provider-cli.py'
-old=target.read_bytes()
-if old==data:
-    print(json.dumps({'updated':False}))
-else:
-    backup=root/('provider-cli.py.backup-'+hashlib.sha256(old).hexdigest())
-    if not backup.exists(): shutil.copy2(target,backup)
-    name=None
+root=pathlib.Path(sys.argv[1]);updated=False;files=[]
+# Verify every helper before replacing any, so a bad payload changes nothing.
+for item in json.load(sys.stdin)['files']:
+    name=item['name']
+    assert name in ('provider-cli.py','provider-login.py','provider-connectors.py') and item['mode'] in (0o755,0o644)
+    data=item['source'].encode('utf-8')
+    assert hashlib.sha256(data).hexdigest()==item['sha256']
+    compile(data,name,'exec')
+    files.append((name,item['mode'],data))
+for name,mode,data in files:
+    target=root/name
+    old=target.read_bytes() if target.exists() else None
+    if old==data:
+        if target.stat().st_mode&0o777!=mode: os.chmod(target,mode)
+        continue
+    if old is not None:
+        backup=root/(name+'.backup-'+hashlib.sha256(old).hexdigest())
+        if not backup.exists(): shutil.copy2(target,backup)
+    stage_name=None
     try:
-        with tempfile.NamedTemporaryFile(dir=root,prefix='.provider-cli-',delete=False) as stage:
-            name=stage.name;stage.write(data);stage.flush();os.fsync(stage.fileno())
-        os.chmod(name,0o755);os.replace(name,target);name=None
+        with tempfile.NamedTemporaryFile(dir=root,prefix='.'+name+'-',delete=False) as stage:
+            stage_name=stage.name;stage.write(data);stage.flush();os.fsync(stage.fileno())
+        os.chmod(stage_name,mode);os.replace(stage_name,target);stage_name=None
     finally:
-        if name: os.unlink(name)
-    print(json.dumps({'updated':True}))
+        if stage_name: os.unlink(stage_name)
+    updated=True
+print(json.dumps({'updated':updated}))
 """
 
 def sync_provider_helper(root):
-    source=(SOFTWARE/'provider-cli.py').read_text()
-    compile(source,'provider-cli.py','exec')
-    payload=json.dumps({'source':source,'sha256':hashlib.sha256(source.encode('utf-8')).hexdigest()})
+    files=[]
+    for name,mode in PROVIDER_HELPERS:
+        source=(SOFTWARE/name).read_text()
+        compile(source,name,'exec')
+        files.append({'name':name,'mode':mode,'source':source,'sha256':hashlib.sha256(source.encode('utf-8')).hexdigest()})
+    payload=json.dumps({'files':files})
     command='sudo -n python3 -c '+shlex.quote(PROVIDER_HELPER_UPDATE)+' /usr/local/lib/kindred'
     try:
         result=subprocess.run(['ssh','-F',str(root/'ssh_config'),'-T','-oBatchMode=yes',

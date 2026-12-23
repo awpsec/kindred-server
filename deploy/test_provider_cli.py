@@ -49,6 +49,24 @@ class SubscriptionAccountIsolation(unittest.TestCase):
                 self.assertEqual(bridge.account('claude-code','usage',{})['email'],'personal@example.test')
                 self.assertEqual(bridge.claude_quota(legacy,identity),[])
 
+class ExpiredClaudeSignIn(unittest.TestCase):
+    def test_saved_but_expired_sign_in_asks_to_reconnect(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, 'home', return_value=Path(directory)):
+            binary = Path(directory) / 'fixture-claude'
+            binary.write_text("#!/usr/bin/python3\nprint('{\"loggedIn\": false, \"authMethod\": \"none\"}')\n")
+            binary.chmod(0o700)
+            with patch.dict(bridge.BIN, {'claude-code':str(binary)}):
+                fresh = bridge.account('claude-code','account',{})
+                self.assertFalse(fresh['connected']);self.assertFalse(fresh['expired'])
+                self.assertIn('Sign in', fresh['message'])
+                env = bridge.environment('claude-code')
+                saved = Path(env['CLAUDE_CONFIG_DIR'])/'.credentials.json'
+                saved.parent.mkdir(parents=True, exist_ok=True);saved.write_text('{"fixture-secret": "never-returned"}')
+                stale = bridge.account('claude-code','account',{})
+                self.assertFalse(stale['connected']);self.assertTrue(stale['expired'])
+                self.assertIn('Reconnect', stale['message'])
+                self.assertNotIn('never-returned', json.dumps(stale))
+
 USAGE_REPLY={'subscription_type':'max','rate_limits_available':True,'rate_limits':{
     'five_hour':{'utilization':27,'resets_at':'2026-12-09T06:40:00.534347+00:00'},
     'seven_day':{'utilization':63.5,'resets_at':'2026-12-09T07:00:00Z'},

@@ -388,23 +388,35 @@ class ProviderBridgeUpgrade(unittest.TestCase):
     def test_upgrade_is_atomic_idempotent_and_preserves_other_files(self):
         import sys,hashlib
         with tempfile.TemporaryDirectory() as folder:
-            root=Path(folder);target=root/'provider-cli.py';target.write_text('old = True\n')
+            root=Path(folder)/'lib';root.mkdir();target=root/'provider-cli.py';target.write_text('old = True\n')
+            login=root/'provider-login.py';login.write_text('old_login = True\n')
             credentials=root/'credentials';credentials.write_text('private fixture')
+            def item(name,source,mode=0o755):
+                return {'name':name,'mode':mode,'source':source,'sha256':hashlib.sha256(source.encode()).hexdigest()}
             source='unlimited = True\n'
-            payload={'source':source,'sha256':hashlib.sha256(source.encode()).hexdigest()}
+            payload={'files':[item('provider-cli.py',source),item('provider-login.py','new_login = True\n'),item('provider-connectors.py','connectors = True\n',0o644)]}
             def update(value):
                 return subprocess.run([sys.executable,'-c',manager.PROVIDER_HELPER_UPDATE,str(root)],input=json.dumps(value),text=True,capture_output=True)
             self.assertEqual(json.loads(update(payload).stdout),{'updated':True})
             self.assertEqual(target.read_text(),source)
-            self.assertEqual(len(list(root.glob('provider-cli.py.backup-*'))),1)
+            # The sign-in helper is refreshed too; an old one cannot read newer Claude sign-in links.
+            self.assertEqual(login.read_text(),'new_login = True\n')
+            self.assertEqual((root/'provider-connectors.py').stat().st_mode&0o777,0o644)
+            self.assertEqual(login.stat().st_mode&0o777,0o755)
             self.assertEqual(next(root.glob('provider-cli.py.backup-*')).read_text(),'old = True\n')
+            self.assertEqual(next(root.glob('provider-login.py.backup-*')).read_text(),'old_login = True\n')
+            self.assertEqual(len(list(root.glob('*.backup-*'))),2)
             self.assertEqual(json.loads(update(payload).stdout),{'updated':False})
             self.assertEqual(credentials.read_text(),'private fixture')
-            self.assertNotEqual(update(dict(payload,sha256='invalid')).returncode,0)
+            bad=json.loads(json.dumps(payload));bad['files'][0]=item('provider-cli.py','changed = True\n');bad['files'][1]['sha256']='invalid'
+            self.assertNotEqual(update(bad).returncode,0)
+            # One bad helper leaves every helper unchanged.
             self.assertEqual(target.read_text(),source)
             broken='this is invalid python !!!'
-            self.assertNotEqual(update({'source':broken,'sha256':hashlib.sha256(broken.encode()).hexdigest()}).returncode,0)
+            self.assertNotEqual(update({'files':[item('provider-cli.py',broken)]}).returncode,0)
             self.assertEqual(target.read_text(),source)
+            self.assertNotEqual(update({'files':[item('../escape.py','x = 1\n')]}).returncode,0)
+            self.assertFalse((root.parent/'escape.py').exists())
 
 
 
