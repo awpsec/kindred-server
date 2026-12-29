@@ -154,6 +154,14 @@ impl Db {
             )
             .optional()?
             .unwrap_or_default();
+        tx.execute(
+            // Keep the claim and original attachments for retries and audit, but
+            // withdrawing a send removes it from every visible history surface. Do it
+            // while the runs are still queued: nobody has read this message, so
+            // taking it back must not invalidate anyone's memory.
+            "UPDATE chat_messages SET kind='withdrawn',suppressed=1 WHERE seq=?",
+            [seq],
+        )?;
         for (id, _, _) in &deliveries {
             tx.execute("DELETE FROM steering_requests WHERE source_run_id=?", [id])?;
             tx.execute(
@@ -161,12 +169,6 @@ impl Db {
                 [id],
             )?;
         }
-        tx.execute(
-            // Keep the claim and original attachments for retries and audit, but
-            // withdrawing a send removes it from every visible history surface.
-            "UPDATE chat_messages SET kind='withdrawn',suppressed=1 WHERE seq=?",
-            [seq],
-        )?;
         let payload = json!({"text":expected,"files":files,"mentions":deliveries.iter().map(|(_,_,bot)|bot).collect::<Vec<_>>(),"reply_to":reply,"reply_excerpt":reply_excerpt,"message_seq":seq,"chat_id":chat});
         tx.execute(
             "INSERT INTO queued_message_claims VALUES(?,?,?,?)",

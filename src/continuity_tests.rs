@@ -1028,3 +1028,28 @@ fn pending_work_does_not_evict_recent_completions_and_memory_notes() {
     // The context budget changes projection only; all pending obligations stay.
     assert_eq!(store::obligations(&db,&next,"",false).unwrap()["total"],60);
 }
+
+#[test]
+fn routine_app_updates_never_lock_memory_but_source_edits_do() {
+    let db=Db::open(":memory:").unwrap();let (bot,run)=setup(&db);let chat=run.chat_id.clone();
+    let locks=|db:&Db| db.0.lock().unwrap().query_row("SELECT (SELECT count(*) FROM continuity_memory_guard),(SELECT count(*) FROM continuity_epochs)",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap();
+    crate::memory_maintenance::remember(&db,&run,&json!({"text":"Standing preference to keep"})).unwrap();
+    // Ticking a checklist hides its old card and posts a fresh one.
+    let list=db.checklist_create(&run,json!({"key":"list","title":"Work","items":[{"title":"First"},{"title":"Second"}]})).unwrap();
+    let item=list["items"][0]["id"].clone();
+    db.checklist_update(&chat,Some(&bot.id),list["id"].as_str().unwrap(),json!({"expected_revision":list["revision"],"item_id":item,"state":"done"})).unwrap();
+    assert_eq!(db.0.lock().unwrap().query_row("SELECT count(*) FROM chat_messages WHERE kind='checklist' AND suppressed=1",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(locks(&db),(0,0));
+    // A queued message nobody has read can be edited, then taken back.
+    let queue=||{db.chat_send_request_mode(&chat,"Original",&[],&[],None,None,"queue").unwrap();
+        db.0.lock().unwrap().query_row("SELECT max(seq) FROM chat_messages WHERE sender='user' AND kind='message'",[],|r|r.get::<_,i64>(0)).unwrap()};
+    let seq=queue();
+    db.edit_queued_message(&chat,seq,"Original","Edited").unwrap();
+    db.restore_queued_message(&chat,seq,"Edited",&db::id()).unwrap();
+    assert_eq!(locks(&db),(0,0));
+    assert!(crate::memory_notes::text(&db,&bot.id).contains("Standing preference to keep"));
+    // Changing what the owner said still withdraws what was derived from it.
+    let said=message(&db,&run,"Deliver on Thursday");
+    db.0.lock().unwrap().execute("UPDATE chat_messages SET body='Deliver on Friday' WHERE seq=?",[said]).unwrap();
+    assert_eq!(locks(&db),(1,1));
+}

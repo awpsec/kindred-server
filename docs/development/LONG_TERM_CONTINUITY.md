@@ -130,12 +130,15 @@ user-message sources. Existing unannotated notes remain `legacy_unverified`.
 Updating a stable topic consolidates it with revision protection. Closed topics
 remain attributed historical records.
 
-Source body edits, relevant suppression changes, deletion and receipt changes
-invalidate dependent notes/summaries. Model-authored message derivatives also
+Edits to written messages, hiding a person's message, deletion and receipt changes
+invalidate dependent notes/summaries. The app reposting, hiding or updating its own
+cards (checklists, artifacts, panels, questions, connection cards), and changes to a
+queued message no bot has read, do not. Model-authored message derivatives also
 inherit their run's source dependencies. Legacy private memory without reliable
 lineage is quarantined from model context after relevant changes, rather than
 being silently erased or treated as current. The owner retains its stored text;
-replacement must be reconstructed from retained sources. This is deliberately
+replacement must be reconstructed from retained sources, and reconstruction keeps
+the replaced notes as `withdrawn` archive rows that bots cannot read. This is deliberately
 coarse invalidation and may withhold unrelated useful context.
 
 Authenticated owner endpoint:

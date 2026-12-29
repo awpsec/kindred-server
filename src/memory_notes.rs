@@ -57,9 +57,12 @@ pub fn clear(c: &Connection, bot: &str) -> Result<()> {
 }
 
 /// Reconstruction after a source invalidation: notes that existed when the
-/// sources changed are withdrawn (positions kept); later notes stay.
+/// sources changed are withdrawn (positions kept); later notes stay. A copy goes
+/// to the archive as `withdrawn`: never shown or searched, but recoverable if
+/// the rebuild dropped something that mattered.
 pub fn withdraw_quarantined(c: &Connection, bot: &str) -> Result<()> {
     if let Some(through) = c.query_row("SELECT through FROM memory_note_quarantine WHERE bot_id=?", [bot], |r| r.get::<_, i64>(0)).optional()? {
+        c.execute("INSERT INTO memory_archive(bot_id,body,origin,source_run,status,created) SELECT bot_id,body,'note',source_run,'withdrawn',created FROM memory_notes WHERE bot_id=? AND idx<=? AND body<>? ORDER BY idx", params![bot, through, REMOVED])?;
         c.execute("UPDATE memory_notes SET body=? WHERE bot_id=? AND idx<=?", params![REMOVED, bot, through])?;
         c.execute("DELETE FROM memory_note_tree WHERE bot_id=? AND lo<=?", params![bot, through])?;
         c.execute("DELETE FROM memory_note_quarantine WHERE bot_id=?", [bot])?;

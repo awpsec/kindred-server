@@ -236,6 +236,7 @@ pub fn remember(db: &Db, run: &Run, args: &Value) -> Result<Value> {
     let reconstructed=quarantined && mode=="replace";
     if reconstructed {
         // The quarantined base is withdrawn; facts saved since then are kept.
+        tx.execute("INSERT INTO memory_archive(bot_id,body,origin,source_run,status,created) SELECT id,memory,'core','','withdrawn',? FROM bots WHERE id=? AND trim(memory)<>''",params![db::now(),run.bot_id])?;
         empty_core(&tx,&run.bot_id)?;
         crate::memory_notes::withdraw_quarantined(&tx,&run.bot_id)?;
         tx.execute("DELETE FROM continuity_memory_guard WHERE bot_id=?",[&run.bot_id])?;
@@ -534,6 +535,10 @@ mod tests {
         let view=read(&db,&run,&json!({})).unwrap().to_string();
         assert!(view.contains("New verified completion") && view.contains("Rebuilt from retained sources"));
         assert!(!view.contains("claim"));
+        // The replaced memory is hidden from the bot, never destroyed.
+        assert!(!search(&db,&run,&json!({"query":"claim"})).unwrap().to_string().contains("claim from"));
+        let kept:Vec<String>=db.0.lock().unwrap().prepare("SELECT body FROM memory_archive WHERE bot_id=? AND status='withdrawn' ORDER BY body").unwrap().query_map([&run.bot_id],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(kept,["Old claim from deleted messages","Quarantined core claim"]);
     }
 
     #[test]

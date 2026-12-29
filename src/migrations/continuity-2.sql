@@ -26,12 +26,21 @@ END;
 -- Coarse invalidation deliberately covers legacy notes without source edges too.
 -- Raw source records remain available; stale derived prose is excluded on read.
 -- Reinstall on upgrade: IF NOT EXISTS would retain the faulty older trigger.
--- Hiding an activity marker leaves its canonical task-work event intact.
--- Checklist/artifact cards may be hidden as part of canonical source edits;
--- keep those and all user edits conservative, even for queued recipients.
+-- Only words count as sources. Most rows are cards that point at a record
+-- (checklists, artifacts, panels, questions, connection cards) and the app
+-- reposts, hides or retargets them as routine bookkeeping. Locking every
+-- member's memory for that hid good notes for weeks. Forgetting or superseding
+-- a source invalidates explicitly in continuity_store, without this trigger.
+-- Bots cannot hide messages and neither can the owner hide a bot's, so hiding
+-- a bot row is display only. A queued send nobody has read is not a source yet.
 DROP TRIGGER IF EXISTS continuity_source_changed;
 CREATE TRIGGER continuity_source_changed AFTER UPDATE OF body,suppressed ON chat_messages
-WHEN (old.body<>new.body AND NOT (
+WHEN ((old.body<>new.body AND old.kind IN ('message','voice_call','voice_recap','assistant','result','task_progress','handoff','collaboration','notice')
+AND NOT (
+  -- Promoting a final reply to the result trims its outer whitespace.
+  old.kind='assistant' AND new.kind='result' AND new.run_id=old.run_id AND new.chat_id=old.chat_id AND new.sender=old.sender
+  AND trim(new.body,char(9)||char(10)||char(13)||' ')=trim(old.body,char(9)||char(10)||char(13)||' ')
+) AND NOT (
   -- This is a presentation-only transition, backed by the same durable call.
   -- Ending a call must not quarantine every participant's private memory.
   old.kind='voice_call' AND new.kind=old.kind AND new.run_id=old.run_id
@@ -48,7 +57,8 @@ WHEN (old.body<>new.body AND NOT (
       AND old.body='failed: '||json_extract(repair.body,'$.previous_error')
       AND json_extract(repair.body,'$.previous_status')='failed'
       AND json_extract(original.body,'$.text')=new.body)
-)) OR (old.suppressed<>new.suppressed AND old.kind NOT IN ('assistant','result','task_progress')) BEGIN
+)) OR (old.suppressed<>new.suppressed AND old.kind IN ('message','voice_call') AND (old.sender='user' OR old.sender LIKE 'human:%')))
+AND old.seq NOT IN (SELECT message_seq FROM pending_queued_messages) BEGIN
   INSERT INTO continuity_epochs VALUES(old.chat_id,1) ON CONFLICT(chat_id) DO UPDATE SET epoch=epoch+1;
   INSERT INTO continuity_memory_guard SELECT value,1 FROM json_each((SELECT members FROM chats WHERE id=old.chat_id)) WHERE value IN(SELECT id FROM bots) ON CONFLICT(bot_id) DO UPDATE SET invalidated=1;
 END;

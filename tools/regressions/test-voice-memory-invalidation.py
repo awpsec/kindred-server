@@ -20,6 +20,7 @@ CREATE TABLE continuity_epochs(chat_id TEXT PRIMARY KEY,epoch INTEGER);
 CREATE TABLE continuity_memory_guard(bot_id TEXT PRIMARY KEY,invalidated INTEGER);
 CREATE TABLE runs(id TEXT PRIMARY KEY,status TEXT,error TEXT,output TEXT);
 CREATE TABLE events(run_id TEXT,kind TEXT,body TEXT);
+CREATE TABLE pending_queued_messages(message_seq INTEGER);
 CREATE TABLE voice_calls(id TEXT PRIMARY KEY,chat_id TEXT,message_seq INTEGER,seconds INTEGER);
 INSERT INTO bots VALUES('bot','Use the bot VM'),('teammate','Keep owner context');
 INSERT INTO chats VALUES('chat','["bot","teammate"]');
