@@ -56,9 +56,46 @@ BOOTSTRAP = '''const {chromium} = require(process.argv[1]);
   const passwordStep=`<!doctype html><form method="post" action="/two-session">
       <input type="password" name="pass" autocomplete="current-password" required>
       <button type="submit">Sign in</button></form>`;
+  // A script-driven site: one page, no form action or field names, buttons that
+  // wait for input, and controlled fields that ignore events without a change.
+  const scripted=`<!doctype html><title>Files</title><div id="root"></div><script>
+    const root=document.getElementById('root'),kind=new URL(location.href).searchParams.get('case');
+    const wait=ms=>new Promise(r=>setTimeout(r,ms)),values={};
+    const control=(field,done)=>{
+      const own=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');let last='';
+      Object.defineProperty(field,'value',{configurable:true,get(){return own.get.call(this)},set(v){last=v;own.set.call(this,v)}});
+      field.addEventListener('input',()=>{const v=own.get.call(field);if(v===last)return;last=v;values[field.type]=v;done()});
+    };
+    const form=(body,next)=>{
+      root.innerHTML='<form class="login-form">'+body+'</form>';
+      const f=root.firstChild,b=f.querySelector('[type=submit]');b.disabled=true;
+      const update=()=>setTimeout(()=>{b.disabled=![...f.querySelectorAll('input:not([type=checkbox])')].every(x=>x.value)},120);
+      for(const i of f.querySelectorAll('input:not([type=checkbox])'))control(i,update);
+      f.onsubmit=e=>{e.preventDefault();b.disabled=true;next(f,b)};
+    };
+    const email='<input id="login-form_username" type="email" autocomplete="username"><label><input type="checkbox">Remember me</label><button type="submit">Continue</button>';
+    const pass='<p>Signing in as you</p><input id="login-form_password" type="password" autocomplete="current-password"><button type="button" id="forgot-password">Forgot password?</button><button type="submit"><span>Sign in</span></button><button type="button">Sign in with Google</button>';
+    const fail=(f,b)=>{f.insertAdjacentHTML('beforebegin','<div role="alert">Unable to sign in</div>');b.disabled=false};
+    form(email,async()=>{
+      await wait(300);
+      if(kind==='code'){root.innerHTML='<input autocomplete="one-time-code">';return}
+      form(pass,async(f,b)=>{
+        window.tries=(window.tries||0)+1;
+        await wait(kind==='slow'?4000:300);
+        if(kind==='hang')return;
+        const right=values.email==='test@example.test'&&values.password==='synthetic-only';
+        if(!right||kind==='reject'&&window.tries===1)return fail(f,b);
+        if(kind==='mfa'){root.innerHTML='<form><input autocomplete="one-time-code"><button>Verify</button></form>';return}
+        await fetch('/acme/session',{method:'POST',body:'{}'});location.href='/acme/home';
+      });
+    });
+  </script>`;
   await context.route('https://other.example.test/**',route=>html(route,passwordStep));
   await context.route('https://login.example.test/**', async route=>{
     const request=route.request(),url=new URL(request.url()),path=url.pathname;
+    if(path==='/acme/login'){posts.length=0;return html(route,scripted)}
+    if(path==='/acme/session')return route.fulfill({json:{}});
+    if(path==='/acme/home')return html(route,'<body data-correct="true"><h1>Files</h1><input type="search"></body>');
     if(path==='/login'&&url.searchParams.has('fixture')){
       if(flow!==request.url()){
         flow=request.url();variant=url.searchParams.get('case');posts.length=0;authenticated=false;
@@ -114,7 +151,7 @@ BOOTSTRAP = '''const {chromium} = require(process.argv[1]);
     if (request.url()==='https://login.example.test/session') {
       const data=new URLSearchParams(request.postData());
       const ok=request.method()==='POST'&&data.get('pass')==='synthetic-only'&&
-        data.get('account')==='test@example.test'&&data.get('empty')==='true'&&
+        data.get('account')==='test@example.test'&&
         data.get('action')==='login'&&data.get('formValue')==='preserved';
       return route.fulfill({contentType:'text/html',body:'<body data-correct="'+ok+'">Result</body>'});
     }
@@ -122,11 +159,8 @@ BOOTSTRAP = '''const {chromium} = require(process.argv[1]);
       contentType:'text/html',
       body:`<!doctype html><form method="post" action="/session">
         <input type="email" name="account" required><input type="password" name="pass" required>
-        <input type="hidden" name="formValue" value="preserved"><input type="hidden" name="empty">
-        <button name="action" value="login">Sign in</button></form>
-        <script>document.forms[0].onsubmit=e=>{
-          e.target.elements.empty.value=String(e.target.elements.pass.value==='');
-        }</script>`
+        <input type="hidden" name="formValue" value="preserved">
+        <button name="action" value="login">Sign in</button></form>`
     });
   });
   await context.pages()[0].goto(process.argv[4], {timeout: 10000});
@@ -408,7 +442,11 @@ class BrowserTests(unittest.TestCase):
                 script, _ = self.login_fixture('docmost', 'lookalike'+str(i))
                 self.change_form(change)
                 info = self.driver.website_login(script, {'op':'login_inspect', 'wait':False})
-                self.assertEqual(info, {'reason':'unsupported', 'origin':'https://login.example.test'})
+                # Only the real page may use Docmost's own sign-in request.
+                if 'formAction' in change:
+                    self.assertEqual(info, {'reason':'unsupported', 'origin':'https://login.example.test'})
+                else:
+                    self.assertEqual(set(info), {'origin','username','stamp'})
                 self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), [])
 
     def test_login_identifier_returns_fresh_password_step(self):
@@ -484,7 +522,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_login_inspection_returns_only_closed_reasons(self):
         for reason, change in [
-            ('identifier', 'form.elements.pass.remove();history.replaceState(null,"","/contact")'),
+            ('identifier', 'form.elements.pass.remove();form.querySelector("button").textContent="Send";history.replaceState(null,"","/contact")'),
             ('no_password', 'form.remove()'),
             ('embedded', 'form.outerHTML="<iframe></iframe>"'),
             ('verification', 'form.elements.pass.name="otp"'),
@@ -492,16 +530,21 @@ class BrowserTests(unittest.TestCase):
             ('verification', 'form.insertAdjacentHTML("beforeend",\'<input name="verificationCode">\')'),
             ('new_password', 'form.elements.pass.autocomplete="new-password"'),
             ('new_password', 'form.elements.pass.name="confirmPassword"'),
+            ('new_password', 'form.querySelector("button").textContent="Create account"'),
+            ('new_password', 'history.replaceState(null,"","/register")'),
             ('filled', 'form.elements.pass.value="never-echo"'),
-            ('multiple', 'form.insertAdjacentHTML("beforeend","<button>Other</button>")'),
+            ('multiple', 'form.insertAdjacentHTML("beforeend","<button>Continue</button>")'),
             ('multiple', 'form.insertAdjacentHTML("afterend","<form><input type=password></form>")'),
             ('unsupported', 'form.method="get"'),
             ('unsupported', 'form.action="https://different.example.test/"'),
             ('unsupported', 'form.querySelector("button").formAction="/different"'),
             ('unsupported', 'form.querySelector("button").formMethod="get"'),
             ('unsupported', 'form.querySelector("button").formTarget="_blank"'),
-            ('unsupported', 'form.elements.pass.removeAttribute("name")'),
-            ('unsupported', 'form.replaceWith(...form.children)'),
+            ('unsupported', 'form.elements.pass.readOnly=true'),
+            ('unsupported', 'form.querySelector("button").textContent="Subscribe";form.replaceWith(...form.children)'),
+            ('identifier', 'form.elements.pass.remove();form.querySelector("button").textContent="Email me a link"'),
+            ('identifier', 'form.elements.pass.remove();history.replaceState(null,"","/reset-password/login")'),
+            ('identifier', 'form.elements.pass.remove();form.insertAdjacentHTML("afterend","<form><input type=email name=newsletter></form>")'),
         ]:
             with self.subTest(reason=reason, change=change):
                 script, _ = self.login_page()
@@ -559,17 +602,103 @@ class BrowserTests(unittest.TestCase):
             time.sleep(.05)
         self.fail('Native form POST was not received')
 
-    def test_website_login_does_not_fill_intercepted_or_invalid_forms(self):
-        for change in [
-            'form.onsubmit=e=>{e.preventDefault();document.body.dataset.empty=String(!form.elements.pass.value)}',
-            'form.elements.pass.pattern="[0-9]{5}"',
-            'form.onsubmit=()=>{form.setAttribute("action","/other")}'
+    def scripted_page(self, case):
+        self.driver.call('Page.navigate', {'url':'https://login.example.test/acme/login?case='+case}, self.driver.session)
+        script = (ROOT / 'deploy/website-login.js').read_text()
+        info = self.driver.website_login(script, {'op':'login_inspect'})
+        self.assertEqual((info['origin'], info['username'], info['step']), ('https://login.example.test', True, 'identifier'))
+        follow = self.driver.website_login(script, {'op':'login_identifier', 'username':'test@example.test',
+                                                    'origin':info['origin'], 'stamp':info['stamp']})
+        return script, follow
+
+    def submit(self, script, page, password='synthetic-only', username=''):
+        return self.driver.website_login(script, {'op':'login_submit', 'origin':page['origin'], 'stamp':page['stamp'],
+            'login':{'username':username, 'password':password, 'expected_account':'test@example.test'}})
+
+    def assert_no_login_left(self):
+        self.assertTrue(self.driver.evaluate(
+            '[...document.querySelectorAll("input")].every(i=>!["synthetic-only","wrong-password"].includes(i.value))'))
+
+    def test_scripted_two_step_sign_in(self):
+        for case in ('ok', 'slow'):
+            with self.subTest(case=case):
+                script, page = self.scripted_page(case)
+                self.assertEqual(set(page), {'origin', 'username', 'stamp'})
+                self.assertFalse(page['username'])
+                self.assertEqual(self.submit(script, page), {'submitted':True})
+                self.wait_for_login_result(self.driver)
+                self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), ['/acme/session'])
+
+    def test_scripted_sign_in_reports_a_decline_and_allows_a_correction(self):
+        script, page = self.scripted_page('reject')
+        reply = self.submit(script, page, 'wrong-password')
+        self.assertEqual((reply['submitted'], reply['reason']), (False, 'declined'))
+        self.assertEqual(set(reply['page']), {'origin', 'username', 'stamp'})
+        self.assert_no_login_left()
+        self.assertEqual(self.driver.evaluate('window.tries'), 1)
+        self.assertEqual(self.submit(script, reply['page']), {'submitted':True})
+        self.wait_for_login_result(self.driver)
+
+    def test_scripted_sign_in_stops_at_verification_and_never_leaves_a_password(self):
+        script, page = self.scripted_page('mfa')
+        self.assertEqual(self.submit(script, page), {'submitted':False, 'reason':'verification'})
+        _, reply = self.scripted_page('code')
+        self.assertEqual(reply, {'reason':'verification', 'origin':'https://login.example.test'})
+        script, page = self.scripted_page('hang')
+        self.assertEqual(self.submit(script, page), {'submitted':False})
+        self.assert_no_login_left()
+        self.assertEqual(self.driver.evaluate('window.tries'), 1)
+
+    def test_scripted_variants(self):
+        done = 'document.body.innerHTML="Signed in"'
+        good = 'pass.value==="synthetic-only"&&user.value==="test@example.test"'
+        setup = 'const pass=form.elements.pass,user=form.elements.account,button=form.querySelector("button");'
+        for name, change in [
+            ('intercepted', f'form.onsubmit=e=>{{e.preventDefault();if({good}){done}}}'),
+            ('no method', f'form.removeAttribute("method");form.removeAttribute("action");form.onsubmit=e=>{{e.preventDefault();if({good}){done}}}'),
+            ('no form', f'button.type="button";button.onclick=()=>{{if({good}){done}}};form.replaceWith(...form.children);document.body.insertAdjacentHTML("afterbegin","<input type=text name=search>")'),
+            ('no button', f'button.remove();form.onsubmit=e=>{{e.preventDefault();if({good}){done}}}'),
+            ('several buttons', f'form.insertAdjacentHTML("afterbegin","<button>Sign in with SSO</button>");form.onsubmit=e=>{{e.preventDefault();if(e.submitter===button&&{good}){done}}}'),
+            ('web component', f'const host=document.createElement("div"),root=host.attachShadow({{mode:"open"}});form.onsubmit=e=>{{e.preventDefault();if({good}){done}}};root.append(form);document.body.append(host)'),
         ]:
-            script, request = self.login_page()
-            self.driver.evaluate('(()=>{const form=document.forms[0];'+change+'})()')
-            self.assertEqual(self.driver.website_login(script, request), {'submitted':False})
-            self.assertTrue(self.driver.evaluate('document.forms[0].elements.pass.required && !document.forms[0].elements.pass.value'))
-            self.assertNotEqual(self.driver.evaluate('document.body.dataset.empty'), 'false')
+            with self.subTest(name=name):
+                script, _ = self.login_page()
+                self.change_form(setup + change)
+                info = self.driver.website_login(script, {'op':'login_inspect'})
+                self.assertIn('stamp', info)
+                self.assertEqual(self.submit(script, info, username='test@example.test'), {'submitted':True})
+                self.assertEqual(self.driver.evaluate('document.body.textContent'), 'Signed in')
+
+    def test_website_login_never_sends_or_keeps_an_unsafe_submission(self):
+        for change in [
+            # Nothing takes the submission, so it would put the password in the address.
+            'form.removeAttribute("method");form.removeAttribute("action")',
+            'form.onsubmit=()=>{form.setAttribute("action","https://other.example.test/")}',
+            'form.elements.pass.pattern="[0-9]{5}"',
+            'form.elements.pass.maxLength=4',
+            'form.elements.pass.oninput=e=>e.target.value=""',
+            'form.elements.account.oninput=()=>{form.action="/elsewhere"}',
+        ]:
+            with self.subTest(change=change):
+                script, _ = self.login_page()
+                self.change_form(change)
+                info = self.driver.website_login(script, {'op':'login_inspect'})
+                before = self.driver.evaluate('location.href')
+                reply = self.submit(script, info, username='test@example.test')
+                self.assertFalse(reply['submitted'])
+                self.assertEqual(self.driver.evaluate('location.href'), before)
+                self.assertTrue(self.driver.evaluate('document.forms[0].elements.pass.required'))
+                self.assert_no_login_left()
+
+    def test_native_sign_in_page_returned_again_is_a_decline(self):
+        script, _ = self.login_page()
+        self.change_form('form.action="/login-again"')
+        info = self.driver.website_login(script, {'op':'login_inspect'})
+        reply = self.submit(script, info, username='test@example.test')
+        self.assertEqual((reply['submitted'], reply['reason']), (False, 'declined'))
+        self.assertTrue(reply['page']['username'])
+        self.assertNotEqual(reply['page']['stamp'], info['stamp'])
+        self.assert_no_login_left()
 
     def login_wire(self, script, enabled, *operations):
         hello = {'op':'hello', 'protocol':1, 'observer':script, 'login':enabled}
@@ -577,7 +706,7 @@ class BrowserTests(unittest.TestCase):
         args = ['python3', str(ROOT / 'deploy/browser-driver.py'), self.directory.name]
         if self.driver.display:
             args.append(self.driver.display)
-        result = subprocess.run(args, input=data, capture_output=True, text=True, timeout=20, check=True)
+        result = subprocess.run(args, input=data, capture_output=True, text=True, timeout=40, check=True)
         self.assertEqual(result.stderr, '')
         for private in ('private-path','synthetic-only','test@example.test','?fixture='):
             self.assertNotIn(private, result.stdout)

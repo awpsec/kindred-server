@@ -292,7 +292,7 @@ class Driver:
     def inspect_login(self, source, wait=True, expected_page=None):
         # Keep card checks short. After the identifier, allow more time for
         # same-tab navigation and hydration. Only the inspection can repeat.
-        deadline = time.monotonic() + (8 if expected_page else 3)
+        deadline = time.monotonic() + (12 if expected_page else 3)
         if expected_page:
             time.sleep(0.15)
         while True:
@@ -314,7 +314,8 @@ class Driver:
         # Only the next page in the owner's original tab and website may
         # continue this approval. Never replay the identifier or a password.
         result = self.inspect_login(source, expected_page=(frame, origin))
-        if result.get('origin') != origin or result.get('step') == 'identifier':
+        if (result.get('origin') != origin or result.get('step') == 'identifier'
+                or result.get('reason') == 'identifier'):
             raise BrowserUnavailable('authentication')
         return result
 
@@ -354,7 +355,7 @@ class Driver:
                              'embedded', 'multiple', 'filled', 'unsupported', 'new_password'):
                 return {'reason': signature, 'origin': frame['securityOrigin']}
         if (not isinstance(signature, list) or len(signature) < 3
-                or signature[2] not in ('identifier', 'native', 'docmost')
+                or signature[2] not in ('identifier', 'form', 'docmost')
                 or signature[0] != frame['securityOrigin'] or type(signature[1]) is not bool):
             raise BrowserUnavailable('authentication')
         # Tie approval to this exact process, tab, document and login form.
@@ -363,7 +364,7 @@ class Driver:
         stamp = hashlib.sha256(json.dumps(binding).encode()).hexdigest()
         if request['op'] == 'login_inspect':
             receipt = {'origin': signature[0], 'username': signature[1], 'stamp': stamp}
-            if signature[2] != 'native':
+            if signature[2] != 'form':
                 receipt['step'] = signature[2]
             if request.get('icon'):
                 icon = invoke('site-icon')
@@ -375,15 +376,88 @@ class Driver:
         if request['op'] == 'login_identifier':
             if signature[2] != 'identifier' or not request.get('username'):
                 raise BrowserUnavailable('authentication')
-            if invoke(signature, {'username': request['username']}) is not True:
-                raise BrowserUnavailable('authentication')
+            try:
+                if not invoke(signature, {'username': request['username']}):
+                    raise BrowserUnavailable('authentication')
+            except BrowserUnavailable as error:
+                # Leaving the page is this step's usual result. Only the next
+                # password form on this website can continue the approval.
+                if error.code != 'navigation':
+                    raise
             return self.password_step(source, frame['id'], signature[0])
         if signature[2] == 'identifier':
             raise BrowserUnavailable('authentication')
-        submitted = invoke(signature, request['login'])
-        if signature[2] == 'docmost' and submitted in ('verification', 'declined'):
-            return {'submitted': False, 'reason': submitted}
-        return {'submitted': submitted is True}
+        if signature[2] == 'docmost':
+            submitted = invoke(signature, request['login'])
+            if submitted in ('verification', 'declined'):
+                return {'submitted': False, 'reason': submitted}
+            return {'submitted': submitted is True}
+        try:
+            before = invoke(signature, request['login'])
+            if not before:
+                return {'submitted': False}
+        except BrowserUnavailable as error:
+            if error.code != 'navigation':
+                raise
+            before = None
+        return self.login_outcome(source, signature[0], before)
+
+    def login_outcome(self, source, origin, before):
+        # Watch the page until it settles. Never send the login again. A form
+        # that stays or comes back means the website did not accept it.
+        settle = {'gone': 1.5, 'verification': .5, 'declined': .7, 'empty': 3, 'restarted': 3}
+        deadline, state, since = time.monotonic() + 15, None, 0
+        while time.monotonic() < deadline:
+            time.sleep(0.2)
+            try:
+                self.focus_page()
+                latest = self.page_function(source, {'op': 'outcome', 'before': before})
+            except BrowserUnavailable as error:
+                if error.code == 'identity_changed':
+                    raise
+                latest = 'pending'
+            if latest != state:
+                state, since = latest, time.monotonic()
+            if state in settle and time.monotonic() - since >= settle[state]:
+                break
+        else:
+            state = None
+        if state == 'gone':
+            return {'submitted': True}
+        # The page keeps no login the bot could later reveal.
+        try:
+            self.focus_page()
+            self.page_function(source, {'op': 'clear'})
+        except BrowserUnavailable:
+            pass
+        if state == 'verification':
+            return {'submitted': False, 'reason': 'verification'}
+        if state is None:
+            return {'submitted': False}
+        reply = {'submitted': False, 'reason': 'declined'}
+        try:
+            page = self.login_once(source, {'op': 'login_inspect'})
+            if page.get('origin') == origin and 'stamp' in page and 'step' not in page:
+                reply['page'] = page
+        except BrowserUnavailable:
+            pass
+        return reply
+
+    def page_function(self, source, *arguments):
+        handle = self.call('Runtime.evaluate', {
+            'expression': 'document', 'contextId': self.context
+        }, self.session)
+        document = handle.get('result', {}).get('objectId')
+        if 'exceptionDetails' in handle or not document:
+            raise BrowserUnavailable('navigation')
+        result = self.call('Runtime.callFunctionOn', {
+            'functionDeclaration': source, 'objectId': document,
+            'arguments': [{'value': value} for value in arguments],
+            'returnByValue': True, 'silent': True, 'awaitPromise': True
+        }, self.session)
+        if 'exceptionDetails' in result:
+            raise BrowserUnavailable('navigation')
+        return result['result'].get('value')
 
     def observe_once(self, origin, values):
         self.focus_page(origin)

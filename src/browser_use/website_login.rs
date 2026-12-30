@@ -134,7 +134,10 @@ fn inspection_reason(value: &Value) -> Option<&str> {
 // manual control. Passive card checks still learn only the reason.
 fn unavailable(value: &Value, reason: &str, preview: bool) -> Value {
     let mut reply = json!({"status":"unavailable","reason":reason});
-    if let Some(origin) = value["origin"].as_str().filter(|o| !preview && valid_origin(o)) {
+    if let Some(origin) = value["origin"]
+        .as_str()
+        .filter(|o| !preview && valid_origin(o))
+    {
         reply["origin"] = json!(origin);
     }
     reply
@@ -205,6 +208,21 @@ fn decline(app: &Shared, task: &UserTask, stamp: &str) -> Result<Value> {
         rusqlite::params![task.id, stamp, correction],
     )?;
     Ok(json!({"status":"declined","correction":correction}))
+}
+
+// The website may answer with a fresh copy of its form. Bind the owner's one
+// correction to that page, and only while it is the same website.
+fn declined(app: &Shared, task: &UserTask, origin: &str, page: &Value) -> Result<Value> {
+    let Ok(page) = inspected(page) else {
+        return Ok(json!({"status":"declined"}));
+    };
+    if page["origin"] != origin || page.get("step").is_some() {
+        return Ok(json!({"status":"declined"}));
+    }
+    let mut reply = decline(app, task, page["stamp"].as_str().unwrap_or(""))?;
+    reply["stamp"] = page["stamp"].clone();
+    reply["username"] = page["username"].clone();
+    Ok(reply)
 }
 
 fn claim_correction(
@@ -325,14 +343,16 @@ pub(crate) async fn handle(
     };
     if observed["origin"] != *origin
         || observed["stamp"] != *stamp
-        || observed["username"] != !username.is_empty()
+        // A password step may already have its username. The guest refuses
+        // the login when that page names a different account.
+        || (observed["username"] == true && username.is_empty())
     {
         return Err(Error::with_status(StatusCode::PRECONDITION_FAILED, CHANGED));
     }
     if let Some(id) = correction {
         // Only a fresh manual entry can correct a rejected login. There is
         // no equivalent transition for codes, MFA, or ambiguous submissions.
-        if vault.is_some() || observed["step"] != "docmost" {
+        if vault.is_some() || observed["step"] == "identifier" {
             return Err(Error::with_status(StatusCode::CONFLICT, UNCERTAIN));
         }
         claim_correction(&app, &task, stamp, id)?;
@@ -348,6 +368,9 @@ pub(crate) async fn handle(
             "stamp":stamp,"username":username}))
             .await
             .map_err(|_| anyhow::anyhow!(UNCERTAIN))?;
+        if next["reason"] == "verification" && next["origin"] == *origin {
+            return Ok(Json(json!({"status":"verification"})));
+        }
         let next = inspected(&next).map_err(|_| anyhow::anyhow!(UNCERTAIN))?;
         if next["origin"] != *origin || next["step"] == "identifier" || !check()? {
             return Err(Error::with_status(StatusCode::CONFLICT, UNCERTAIN));
@@ -371,11 +394,18 @@ pub(crate) async fn handle(
         .map_err(|_| anyhow::anyhow!(UNCERTAIN))?;
     if reply["submitted"] != true {
         // Keep control with the owner and never relay site errors.
-        if target["step"] == "docmost" && reply["submitted"] == false {
+        if reply["submitted"] == false {
             match reply["reason"].as_str() {
                 Some("verification") => return Ok(Json(json!({"status":"verification"}))),
-                Some("declined") if observed_docmost => {
-                    return Ok(Json(decline(&app, &task, stamp)?));
+                Some("declined") if target["step"] == "docmost" => {
+                    return Ok(Json(if observed_docmost {
+                        decline(&app, &task, stamp)?
+                    } else {
+                        json!({"status":"declined"})
+                    }));
+                }
+                Some("declined") => {
+                    return Ok(Json(declined(&app, &task, origin, &reply["page"])?));
                 }
                 _ => {}
             }
@@ -385,8 +415,8 @@ pub(crate) async fn handle(
     app.db
         .ready_user_task(&task, slot, "done")
         .map_err(|_| anyhow::anyhow!(UNCERTAIN))?;
-    // Native form submission only confirms delivery. The dedicated adapter
-    // also checks the site’s positive response before returning success.
+    // The sign-in form is gone, but only the dedicated adapter also checks
+    // the site’s positive response before calling the login verified.
     Ok(Json(
         json!({"status":"ready","verified":target["step"] == "docmost"}),
     ))
@@ -480,7 +510,11 @@ mod tests {
             unavailable(&blocked, "identifier", true),
             json!({"status":"unavailable","reason":"identifier"})
         );
-        for guest in [json!("https://example.test/private?path"), json!("a page title"), json!(7)] {
+        for guest in [
+            json!("https://example.test/private?path"),
+            json!("a page title"),
+            json!(7),
+        ] {
             assert!(
                 unavailable(&json!({"origin":guest}), "unsupported", false)
                     .get("origin")
@@ -567,6 +601,25 @@ mod tests {
         assert!(claim_correction(&app, &task, stamp, &random).is_err());
         claim_correction(&app, &task, stamp, &id).unwrap();
         assert!(claim_correction(&app, &task, stamp, &id).is_err());
+        let page = json!({"origin":body["origin"],"stamp":"c".repeat(64),"username":false,"title":"private"});
+        let origin = body["origin"].as_str().unwrap();
+        for bad in [
+            Value::Null,
+            json!({"origin":"https://other.example.test","stamp":"c".repeat(64),"username":true}),
+            json!({"origin":origin,"stamp":"c".repeat(64),"username":true,"step":"identifier"}),
+        ] {
+            assert_eq!(
+                declined(&app, &task, origin, &bad).unwrap(),
+                json!({"status":"declined"})
+            );
+        }
+        let fresh = declined(&app, &task, origin, &page).unwrap();
+        assert_eq!(fresh["stamp"], page["stamp"]);
+        assert_eq!(fresh["username"], false);
+        assert!(fresh.get("title").is_none());
+        let id = uuid::Uuid::parse_str(fresh["correction"].as_str().unwrap()).unwrap();
+        assert!(claim_correction(&app, &task, stamp, &id).is_err());
+        claim_correction(&app, &task, &"c".repeat(64), &id).unwrap();
         let next = decline(&app, &task, stamp).unwrap();
         assert_ne!(next["correction"], result["correction"]);
         assert!(claim_correction(&app, &task, stamp, &id).is_err());
