@@ -408,7 +408,7 @@ class BrowserTests(unittest.TestCase):
                 script, _ = self.login_fixture('docmost', 'lookalike'+str(i))
                 self.change_form(change)
                 info = self.driver.website_login(script, {'op':'login_inspect', 'wait':False})
-                self.assertEqual(info, {'reason':'unsupported'})
+                self.assertEqual(info, {'reason':'unsupported', 'origin':'https://login.example.test'})
                 self.assertEqual(self.driver.evaluate('window.fixturePostPaths()'), [])
 
     def test_login_identifier_returns_fresh_password_step(self):
@@ -507,7 +507,7 @@ class BrowserTests(unittest.TestCase):
                 script, _ = self.login_page()
                 self.change_form(change)
                 result = self.driver.website_login(script, {'op':'login_inspect','wait':False})
-                self.assertEqual(result, {'reason':reason})
+                self.assertEqual(result, {'reason':reason, 'origin':'https://login.example.test'})
 
     def test_login_recognizes_native_variants(self):
         for change in [

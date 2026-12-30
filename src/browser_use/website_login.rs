@@ -130,6 +130,16 @@ fn inspection_reason(value: &Value) -> Option<&str> {
     }
 }
 
+// The owner's explicit inspection may name the site even when its form needs
+// manual control. Passive card checks still learn only the reason.
+fn unavailable(value: &Value, reason: &str, preview: bool) -> Value {
+    let mut reply = json!({"status":"unavailable","reason":reason});
+    if let Some(origin) = value["origin"].as_str().filter(|o| !preview && valid_origin(o)) {
+        reply["origin"] = json!(origin);
+    }
+    reply
+}
+
 // Keep only known typed metadata. Never relay guest messages or extra fields.
 fn inspected(value: &Value) -> Result<Value> {
     let origin = value["origin"].as_str().unwrap_or("");
@@ -293,6 +303,9 @@ pub(crate) async fn handle(
         return blocked("browser_unavailable");
     };
     if let Some(reason) = inspection_reason(&reply) {
+        if read_only {
+            return Ok(Json(unavailable(&reply, reason, preview)));
+        }
         return blocked(reason);
     }
     let observed = inspected(&reply)?;
@@ -456,6 +469,22 @@ mod tests {
             assert_eq!(
                 inspection_reason(&json!({"reason": guest, "origin": body["password"]})),
                 Some(safe)
+            );
+        }
+        let blocked = json!({"reason":"identifier","origin":body["origin"],"title":"private"});
+        assert_eq!(
+            unavailable(&blocked, "identifier", false),
+            json!({"status":"unavailable","reason":"identifier","origin":body["origin"]})
+        );
+        assert_eq!(
+            unavailable(&blocked, "identifier", true),
+            json!({"status":"unavailable","reason":"identifier"})
+        );
+        for guest in [json!("https://example.test/private?path"), json!("a page title"), json!(7)] {
+            assert!(
+                unavailable(&json!({"origin":guest}), "unsupported", false)
+                    .get("origin")
+                    .is_none()
             );
         }
         assert_eq!(

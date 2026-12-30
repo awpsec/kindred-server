@@ -348,10 +348,11 @@ class Driver:
         if not self.binding_current():
             raise BrowserUnavailable('identity_changed')
         if isinstance(signature, str) and request['op'] == 'login_inspect':
-            # Diagnostics are a closed set. No page text, URLs or field values.
+            # Diagnostics are a closed set. No page text, paths or field values.
+            # Naming the site lets its owner save a login for a page that needs manual control.
             if signature in ('loading', 'not_focused', 'no_password', 'identifier', 'verification',
                              'embedded', 'multiple', 'filled', 'unsupported', 'new_password'):
-                return {'reason': signature}
+                return {'reason': signature, 'origin': frame['securityOrigin']}
         if (not isinstance(signature, list) or len(signature) < 3
                 or signature[2] not in ('identifier', 'native', 'docmost')
                 or signature[0] != frame['securityOrigin'] or type(signature[1]) is not bool):
